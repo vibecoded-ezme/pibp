@@ -1,0 +1,2 @@
+#pragma once
+#define PIBP_VERSION "@PROJECT_VERSION@"
