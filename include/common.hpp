@@ -14,6 +14,24 @@ namespace fs = std::filesystem;
 
 static_assert(sizeof(std::size_t) >= 8, "pibp requires a 64-bit size_t");
 
+constexpr size_t MAX_THREADS = 64;
+
+// Hard limits for untrusted input.  They bound the memory used by the
+// decoder, encoder, and filter search.
+constexpr uint32_t MAX_IMAGE_DIMENSION = 1000000U;
+constexpr uint64_t MAX_RAW_BYTES = 512ULL * 1024 * 1024;
+constexpr uint64_t MAX_FILTERED_BYTES = MAX_RAW_BYTES + 1024ULL * 1024;
+constexpr uint64_t MAX_COMPRESSED_BYTES = 512ULL * 1024 * 1024;
+constexpr uint64_t MAX_INPUT_BYTES = 1024ULL * 1024 * 1024;
+constexpr uint64_t MAX_ANCILLARY_BYTES = 256ULL * 1024 * 1024;
+constexpr uint64_t MAX_ANCILLARY_CHUNK = 64ULL * 1024 * 1024;
+constexpr size_t MAX_PNG_CHUNKS = 1000000;
+constexpr size_t MAX_PIBP_ENTRIES = 262144;
+constexpr size_t MAX_BLOCK_BYTES = 128U * 1024U * 1024U;
+
+// Resolve a -p style thread count.  0 selects all logical CPUs.
+size_t thread_count(size_t requested);
+
 inline uint32_t
 load_be32(const uint8_t* p)
 {
@@ -50,8 +68,6 @@ store_be64(uint8_t* p, uint64_t v)
 uint32_t crc32_bytes(uint32_t crc, const void* data, size_t size);
 
 void write_all(FILE* file, const void* data, size_t size);
-
-std::vector<uint8_t> read_file(const fs::path& path);
 
 std::string format_size(uint64_t bytes);
 

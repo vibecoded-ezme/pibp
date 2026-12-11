@@ -17,135 +17,130 @@ are in [`benchmarks-dev.md`](benchmarks-dev.md).
 | Memory | 31 GiB |
 | OS | Arch Linux, kernel 7.3.7-zen1 |
 | Compiler | GCC 16.2.1 |
+| pibp | 0.2.0 |
 | Compression | zlib-ng 2.3.3 |
 | Storage | tmpfs (`/tmp`) |
 | Repetitions | five measured runs; best wall time |
 | Level | 6 unless stated otherwise |
 | Filter | auto (the default) |
 | Threads | `-p 0` (12 logical CPUs) unless stated otherwise |
-| Date | 2026-12-10 |
+| Allocator | glibc malloc unless stated otherwise |
+| Date | 2026-12-11 |
 
-The test images are the Plasma `Next` wallpaper, the ImageMagick `wizard`
-image, and square crops of the wallpaper.  Throughput is based on raw
-unfiltered pixel bytes.  Ratio is raw bytes divided by output file size.
+The test images are two real-world files: a 4130x3024 RGB photograph
+(37.467 MB raw) and a 2374x1334 RGBA screenshot (12.668 MB raw), plus square
+crops of the photograph.  Throughput is based on raw unfiltered pixel bytes.
+Ratio is raw bytes divided by output file size.
 
 ## Thread scaling
 
 128 KiB chunks, level 6.
 
-### 5120x2880 RGB, 44.237 MB raw
+### 4130x3024 RGB, 37.467 MB raw
 
 | Configuration | Best ms | Median ms | MB/s | Output MB | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| -p 1 | 1290.20 | 1295.39 | 34.3 | 9.114 | 4.854 |
-| -p 2 | 688.30 | 694.41 | 64.3 | 9.114 | 4.854 |
-| -p 4 | 390.12 | 390.38 | 113.4 | 9.114 | 4.854 |
-| -p 6 | 290.55 | 298.35 | 152.3 | 9.114 | 4.854 |
-| -p 8 | 276.89 | 278.72 | 159.8 | 9.114 | 4.854 |
-| -p 10 | 244.04 | 248.40 | 181.3 | 9.114 | 4.854 |
-| -p 12 | 235.15 | 237.59 | 188.1 | 9.114 | 4.854 |
+| -p 1 | 815.51 | 816.67 | 45.9 | 17.366 | 2.157 |
+| -p 2 | 514.02 | 520.91 | 72.9 | 17.366 | 2.157 |
+| -p 4 | 361.78 | 362.79 | 103.6 | 17.366 | 2.157 |
+| -p 6 | 306.83 | 309.17 | 122.1 | 17.366 | 2.157 |
+| -p 8 | 302.52 | 305.01 | 123.9 | 17.366 | 2.157 |
+| -p 10 | 290.29 | 290.52 | 129.1 | 17.366 | 2.157 |
+| -p 12 | 282.49 | 284.83 | 132.6 | 17.366 | 2.157 |
 
-Scaling is close to linear up to four threads and flattens as the six
-physical cores and their SMT siblings are used.
-
-### ImageMagick `wizard.png`, 6.483 MB raw
+### 2374x1334 RGBA, 12.668 MB raw
 
 | Configuration | Best ms | Median ms | MB/s | Output MB | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| -p 1 | 65.14 | 65.69 | 99.5 | 1.309 | 4.954 |
-| -p 2 | 63.95 | 64.40 | 101.4 | 1.309 | 4.952 |
-| -p 4 | 42.34 | 43.28 | 153.1 | 1.309 | 4.952 |
-| -p 6 | 35.42 | 36.14 | 183.0 | 1.309 | 4.952 |
-| -p 8 | 38.11 | 39.28 | 170.1 | 1.309 | 4.952 |
-| -p 10 | 35.64 | 35.74 | 181.9 | 1.309 | 4.952 |
-| -p 12 | 34.51 | 34.80 | 187.8 | 1.309 | 4.952 |
+| -p 1 | 314.47 | 317.65 | 40.3 | 2.916 | 4.345 |
+| -p 2 | 191.35 | 193.49 | 66.2 | 2.916 | 4.345 |
+| -p 4 | 127.20 | 127.71 | 99.6 | 2.916 | 4.345 |
+| -p 6 | 101.79 | 102.57 | 124.5 | 2.916 | 4.345 |
+| -p 8 | 98.38 | 99.26 | 128.8 | 2.916 | 4.345 |
+| -p 10 | 93.41 | 93.93 | 135.6 | 2.916 | 4.345 |
+| -p 12 | 88.87 | 90.94 | 142.5 | 2.916 | 4.345 |
 
-The fixed filter-search cost is more noticeable at one and two threads on this
-medium image, so those two configurations are nearly identical.
+Scaling is sublinear because decoding, filter selection, and file I/O are partly
+sequential.  The 12-thread run is 2.9x faster than one thread on the large image
+and 3.5x on the medium image; most of the gain arrives by four to six threads.
 
 ## Compared with other encoders
 
 The single-stream numbers below compress exactly the same Sub-filtered bytes in
 one zlib stream; the pibp rows use `--filter sub` so the backends are compared
 on identical input.  They are compression-only: PNG decoding and row filtering
-are excluded.  For context, on the 5120x2880 image decoding takes about
-121 ms and filtering about 24 ms; on the 1024x1024 crop they take about 10 ms
-and 2.3 ms.  The `pibp` lines are end-to-end and include decoding, filtering,
+are excluded.  The `pibp` lines are end-to-end and include decoding, filtering,
 compression, and writing.
 
 The single-stream backends were zlib 1.4, zlib-ng 2.3.3, and libdeflate 1.26.
 Level 6 numbers are the best of five runs; level 9 numbers are the best of
 three.
 
-### 5120x2880 RGB, 44.237 MB raw
+### 4130x3024 RGB, 37.467 MB raw
 
 | Encoder | Level | Time | Compressed MB | Ratio |
 | --- | ---: | ---: | ---: | ---: |
-| zlib | 6 | 3.58 s | 9.221 | 4.798 |
-| zlib-ng | 6 | 1.14 s | 9.030 | 4.899 |
-| libdeflate | 6 | 586.0 ms | 9.322 | 4.746 |
-| pibp, `-p 1` | 6 | 1.27 s | 9.114 | 4.854 |
-| pibp, `-p 12` | 6 | 227.4 ms | 9.114 | 4.854 |
-| zlib | 9 | 50.57 s | 8.414 | 5.258 |
-| zlib-ng | 9 | 13.62 s | 8.356 | 5.295 |
-| libdeflate | 9 | 6.57 s | 8.554 | 5.172 |
-| pibp, `-p 12` | 9 | 1.47 s | 8.570 | 5.162 |
+| zlib | 6 | 1.84 s | 20.293 | 1.846 |
+| zlib-ng | 6 | 552.5 ms | 20.363 | 1.840 |
+| libdeflate | 6 | 463.6 ms | 19.899 | 1.883 |
+| pibp, `-p 1` | 6 | 781.9 ms | 20.665 | 1.813 |
+| pibp, `-p 12` | 6 | 277.6 ms | 20.665 | 1.813 |
+| zlib | 9 | 4.39 s | 19.816 | 1.891 |
+| zlib-ng | 9 | 1.57 s | 19.360 | 1.935 |
+| libdeflate | 9 | 886.5 ms | 19.823 | 1.890 |
+| pibp, `-p 12` | 9 | 377.7 ms | 19.623 | 1.909 |
 
-At level 6 the parallel encoder is about 2.6× faster than libdeflate, 5.0×
-faster than zlib-ng, and 16× faster than zlib, with a 0.9% larger output than
-the best single-stream ratio.  At level 9 it is about 4.5× faster than
-libdeflate and within 0.2% of its ratio.
+At level 6 the parallel encoder is about 1.7x faster than libdeflate, 2.0x
+faster than zlib-ng, and 6.6x faster than zlib, with output 3.8% larger than
+libdeflate and 1.5% larger than zlib-ng.  At level 9 it is about 2.3x faster
+than libdeflate and 4.1x faster than zlib-ng, and its ratio is within 1.4% of
+zlib-ng's single-stream result.
 
-### 1024x1024 RGB, 3.146 MB raw
-
-| Encoder | Level | Time | Compressed MB | Ratio |
-| --- | ---: | ---: | ---: | ---: |
-| zlib | 6 | 231.7 ms | 0.560 | 5.615 |
-| zlib-ng | 6 | 74.3 ms | 0.538 | 5.845 |
-| libdeflate | 6 | 36.4 ms | 0.570 | 5.519 |
-| pibp, `-p 1` | 6 | 85.4 ms | 0.544 | 5.785 |
-| pibp, `-p 12` | 6 | 17.8 ms | 0.544 | 5.785 |
-
-### ImageMagick `wizard.png`, 6.483 MB raw
+### 2374x1334 RGBA, 12.668 MB raw
 
 | Encoder | Level | Time | Compressed MB | Ratio |
 | --- | ---: | ---: | ---: | ---: |
-| zlib | 6 | 88.4 ms | 1.351 | 4.800 |
-| zlib-ng | 6 | 34.3 ms | 1.340 | 4.839 |
-| libdeflate | 6 | 31.0 ms | 1.348 | 4.810 |
-| pibp, `-p 1` | 6 | 59.6 ms | 1.358 | 4.774 |
-| pibp, `-p 12` | 6 | 25.1 ms | 1.358 | 4.774 |
+| zlib | 6 | 755.6 ms | 3.329 | 3.806 |
+| zlib-ng | 6 | 274.0 ms | 3.269 | 3.876 |
+| libdeflate | 6 | 153.6 ms | 3.358 | 3.773 |
+| pibp, `-p 1` | 6 | 336.6 ms | 3.338 | 3.795 |
+| pibp, `-p 12` | 6 | 89.3 ms | 3.338 | 3.795 |
+| zlib | 9 | 6.85 s | 3.126 | 4.053 |
+| zlib-ng | 9 | 2.02 s | 3.114 | 4.068 |
+| libdeflate | 9 | 1.20 s | 3.135 | 4.040 |
+| pibp, `-p 12` | 9 | 248.3 ms | 3.201 | 3.958 |
 
-On this RGBA image the sequential PNG decode is a larger fraction of the
-end-to-end time, so the parallel speedup over zlib-ng is smaller.  Parallel
-decoding is the next step.
+On the RGBA screenshot the sequential PNG decode is a larger fraction of the
+end-to-end time.  At level 6 the parallel encoder is still about 1.7x faster
+than libdeflate, 3.1x faster than zlib-ng, and 8.5x faster than zlib; its
+output is slightly smaller than libdeflate and 2.1% larger than zlib-ng.
 
 ## Compression level
 
-Level 9 is dramatically slower on these images: the 5120x2880 image takes about
-12.4 s at one thread and 1.47 s at twelve threads, versus 1.27 s and 0.23 s at
-level 6.  Level 6 remains the default.  Level 9 is useful only when ratio
-matters more than encoding time.
+Level 9 improves ratio but costs more time, and the penalty depends on the
+image.  On the large photograph it produces an output 7.4% smaller than level 6
+for 1.4x the 12-thread time (2.3x at one thread).  On the screenshot the gain is
+3.3% for 3.0x the 12-thread time (6.0x at one thread).  Level 6 remains the
+default; level 9 is useful only when ratio matters more than encoding time.
 
 ## Auto filter search
 
-A real-world check used 375 PNG files copied from the home directory into
-tmpfs (193 MiB total).  374 encoded correctly and round-tripped through
-Pillow, including four Adam7 interlaced files that were written back as
-progressive images; one original file was truncated before the final
-IDAT/IEND.
+A real-world check used 80 PNG files copied from the home directory into tmpfs
+(1.41 GB of raw pixel data).  All 80 encoded and round-tripped through Pillow.
 
-On the 105 images with at least 200 KiB of raw pixels, the default
+On the 74 images with at least 200 KiB of raw pixels, the default
 `--filter auto` improved output size over always using Sub:
 
-- median improvement: **13.3%**
-- mean improvement: 20.1%
-- best case: 4.13× smaller
-- 7 of 105 files were worse than Sub; worst case was 15.9% larger
+- median improvement: **8.4%**
+- mean improvement: 10.5%
+- best case: 1.45x smaller
+- 1 of 74 files was worse than Sub; worst case was 0.2% larger
 
-Search overhead measured against `--filter sub` was 1.0 ms median on those
-files.  Images below 64 KiB of filtered data skip the search and use Sub.
-Detailed strategy counts, selection accuracy, and the search threshold are in
+The selected strategies were None on 12 files, adaptive on 32, Up on 8, Paeth
+on 20, Sub on 1, and Average on 1.  The auto path was 7.0 ms slower than
+`--filter sub` per file at the median (11.7 ms mean, 35.8 ms worst).  Images
+below 64 KiB of filtered data skip the search and use Sub.  Detailed strategy
+counts, selection accuracy, opt-in strategies, and allocator measurements are in
 [`benchmarks-dev.md`](benchmarks-dev.md).
 
 ## Reproducing

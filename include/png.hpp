@@ -38,14 +38,21 @@ struct Image
     std::vector<Chunk> after;
 };
 
+struct ReadOptions
+{
+    size_t threads{ 0 };
+    bool verbose{ false };
+};
+
 struct EncodeOptions
 {
     int level{ 6 };
     size_t threads{ 0 };
     size_t chunkSize{ 128U * 1024U };
     size_t cutoff{ 128U * 1024U };
-    // 0..4 selects one filter, 5 selects the adaptive heuristic, 6 runs a
-    // sample-based strategy search.
+    // 0..4 select a fixed filter, 5 selects the adaptive MinSum heuristic,
+    // 6 runs a sample-based strategy search, 7..10 select Entropy, Bigrams,
+    // BigEnt, or Brute.
     int filter{ 6 };
     bool verbose{ false };
 };
@@ -58,7 +65,7 @@ struct EncodeStats
     size_t compressedBytes{ 0 };
 };
 
-Image read_png(const fs::path& path);
+Image read_png(const fs::path& path, const ReadOptions& options = {});
 EncodeStats write_png(const fs::path& path, const Image& image, const EncodeOptions& options);
 
 }  // namespace pibp

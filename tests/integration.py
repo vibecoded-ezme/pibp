@@ -95,8 +95,9 @@ def make_apng(width, height, depth, color_type, rows, frames,
     """Build a small APNG.  Each frame is (rows, x, y, delay_num, delay_den)."""
     compressed = frame_data(rows)
     ihdr = struct.pack(">IIBBBBB", width, height, depth, color_type, 0, 0, 0)
+    frame_count = len(frames) + (1 if default_in_animation else 0)
     out = [PNG_SIG, make_chunk(b"IHDR", ihdr),
-           make_chunk(b"acTL", struct.pack(">II", len(frames), 0))]
+           make_chunk(b"acTL", struct.pack(">II", frame_count, 0))]
     sequence = 0
     if default_in_animation:
         out.append(make_chunk(b"fcTL", struct.pack(
@@ -490,6 +491,110 @@ def main():
                    sum(1 for kind, _ in search_decoded["chunks"]
                        if kind == b"IDAT"))
 
+        # A piBP-tagged input above the parallel threshold is decoded chunk by
+        # chunk with the requested worker count.
+        search_again = os.path.join(work, "search-reencoded.png")
+        search_again_result = run(binary, ["-b", "32", "-p", "2", "-v", "-f",
+                                           search_out, search_again])
+        check("decode:" in search_again_result.stderr,
+              "piBP input uses parallel decode")
+        check(decode_png(open(search_again, "rb").read())["raw"]
+              == b"".join(search_rows), "piBP parallel decode round trip")
+
+        # One worker decodes the same chunks sequentially.
+        search_serial = os.path.join(work, "search-reencoded-serial.png")
+        search_serial_result = run(binary, ["-b", "32", "-p", "1", "-v", "-f",
+                                            search_out, search_serial])
+        check("decode:" in search_serial_result.stderr,
+              "single worker decodes piBP metadata")
+        check(open(search_serial, "rb").read() == open(search_again, "rb").read(),
+              "decode worker count does not change output")
+
+        # Inconsistent piBP metadata is rejected instead of being ignored.
+        broken_parts = [PNG_SIG]
+        for kind, payload in parse_chunks(open(search_out, "rb").read()):
+            if kind == b"piBP":
+                data = bytearray(payload)
+                data[24:32] = struct.pack(">Q", 3)  # no longer after zlib header
+                payload = bytes(data)
+            broken_parts.append(make_chunk(kind, payload))
+        broken_path = os.path.join(work, "search-broken-pibp.png")
+        with open(broken_path, "wb") as handle:
+            handle.write(b"".join(broken_parts))
+        broken_out = os.path.join(work, "search-broken-out.png")
+        broken_result = run(binary, ["-b", "32", "-p", "2", "-v", "-f",
+                                     broken_path, broken_out], expect=1)
+        check("piBP" in broken_result.stderr,
+              "bad piBP metadata is rejected")
+        check(not os.path.exists(broken_out),
+              "bad piBP metadata leaves no output")
+
+        # Unknown piBP flag bits and IDAT misalignment are rejected.
+        flag_parts = [PNG_SIG]
+        for kind, payload in parse_chunks(open(search_out, "rb").read()):
+            if kind == b"piBP":
+                data = bytearray(payload)
+                data[1] = 0x0F
+                payload = bytes(data)
+            flag_parts.append(make_chunk(kind, payload))
+        flag_path = os.path.join(work, "search-extra-flag.png")
+        with open(flag_path, "wb") as handle:
+            handle.write(b"".join(flag_parts))
+        run(binary, ["-f", flag_path, broken_out], expect=1)
+
+        merged_parts = [PNG_SIG]
+        merged_idats = []
+        for kind, payload in parse_chunks(open(search_out, "rb").read()):
+            if kind == b"IDAT":
+                merged_idats.append(payload)
+                continue
+            if merged_idats:
+                merged_parts.append(make_chunk(b"IDAT", b"".join(merged_idats)))
+                merged_idats = []
+            merged_parts.append(make_chunk(kind, payload))
+        merged_path = os.path.join(work, "search-merged-idat.png")
+        with open(merged_path, "wb") as handle:
+            handle.write(b"".join(merged_parts))
+        run(binary, ["-f", merged_path, broken_out], expect=1)
+
+        # PNG parsing rejects trailing bytes, invalid chunk types, and
+        # duplicate PLTE chunks.
+        trailing_path = os.path.join(work, "trailing.png")
+        with open(rgb_path, "rb") as handle:
+            trailing_data = handle.read()
+        with open(trailing_path, "wb") as handle:
+            handle.write(trailing_data + b"X")
+        trailing_result = run(binary, ["-f", trailing_path, broken_out],
+                              expect=1)
+        check("trailing" in trailing_result.stderr,
+              "trailing data is rejected")
+
+        type_parts = [PNG_SIG]
+        for kind, payload in parse_chunks(trailing_data):
+            if kind == b"IEND":
+                type_parts.append(make_chunk(b"a1cD", b""))
+            type_parts.append(make_chunk(kind, payload))
+        type_path = os.path.join(work, "bad-chunk-type.png")
+        with open(type_path, "wb") as handle:
+            handle.write(b"".join(type_parts))
+        type_result = run(binary, ["-f", type_path, broken_out], expect=1)
+        check("chunk type" in type_result.stderr,
+              "invalid chunk types are rejected")
+
+        plte_parts = [PNG_SIG]
+        duplicated = False
+        for kind, payload in parse_chunks(palette_png):
+            plte_parts.append(make_chunk(kind, payload))
+            if kind == b"PLTE" and not duplicated:
+                plte_parts.append(make_chunk(kind, payload))
+                duplicated = True
+        plte_path = os.path.join(work, "duplicate-plte.png")
+        with open(plte_path, "wb") as handle:
+            handle.write(b"".join(plte_parts))
+        plte_result = run(binary, ["-f", plte_path, broken_out], expect=1)
+        check("PLTE" in plte_result.stderr,
+              "duplicate PLTE is rejected")
+
         # Thread count does not change the output.
         threaded = os.path.join(work, "rgb-threaded.png")
         run(binary, ["-b", "4", "-p", "1", "-f", rgb_path, threaded])
@@ -522,7 +627,8 @@ def main():
         check(texts == [b"Comment\x00keep me"], "tEXt chunk preserved")
 
         # Every filter mode decodes to the same pixels.
-        for mode in ("0", "1", "2", "3", "4", "adaptive", "auto"):
+        for mode in ("0", "1", "2", "3", "4", "adaptive", "entropy",
+                     "bigrams", "bigent", "brute", "auto"):
             dst = os.path.join(work, f"filter-{mode}.png")
             run(binary, ["-b", "4", "--filter", mode, "-f", rgb_path, dst])
             decoded = decode_png(open(dst, "rb").read())
@@ -573,6 +679,49 @@ def main():
         # Existing output needs -f.
         run(binary, ["-b", "4", rgb_path, multi_path], expect=1)
         run(binary, ["-b", "4", "-f", rgb_path, multi_path])
+
+        # The input cannot be replaced by itself.
+        input_before = open(rgb_path, "rb").read()
+        same_result = run(binary, ["-b", "4", "-f", rgb_path, rgb_path],
+                          expect=1)
+        check("same file" in same_result.stderr,
+              "input cannot be its own output")
+        check(open(rgb_path, "rb").read() == input_before,
+              "same-file rejection preserves the input")
+
+        # Symlink outputs are refused rather than followed.
+        link_path = os.path.join(work, "output-link.png")
+        link_target = os.path.join(work, "output-link-target.png")
+        try:
+            os.symlink(link_target, link_path)
+        except (OSError, NotImplementedError):
+            pass
+        else:
+            link_result = run(binary, ["-f", rgb_path, link_path], expect=1)
+            check("symlink" in link_result.stderr,
+                  "symlink output is refused")
+            check(not os.path.exists(link_target),
+                  "symlink target is not created")
+
+        # Oversized dimensions are rejected before any large allocation.
+        huge_ihdr = struct.pack(">IIBBBBB", 1000001, 1, 8, 0, 0, 0, 0)
+        huge_path = os.path.join(work, "huge-dimensions.png")
+        with open(huge_path, "wb") as handle:
+            handle.write(PNG_SIG + make_chunk(b"IHDR", huge_ihdr)
+                         + make_chunk(b"IEND", b""))
+        huge_out = os.path.join(work, "huge-dimensions-out.png")
+        huge_result = run(binary, ["-f", huge_path, huge_out], expect=1)
+        check("dimensions" in huge_result.stderr,
+              "oversized dimensions are rejected")
+
+        large_ihdr = struct.pack(">IIBBBBB", 100000, 100000, 8, 6, 0, 0, 0)
+        large_path = os.path.join(work, "huge-raw.png")
+        with open(large_path, "wb") as handle:
+            handle.write(PNG_SIG + make_chunk(b"IHDR", large_ihdr)
+                         + make_chunk(b"IEND", b""))
+        large_result = run(binary, ["-f", large_path, huge_out], expect=1)
+        check("too large" in large_result.stderr,
+              "oversized pixel data is rejected")
 
         # Help and version work without positional arguments.
         check(run(binary, ["--help"]).returncode == 0, "--help")

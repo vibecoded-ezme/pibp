@@ -36,13 +36,15 @@ usage()
         "\n"
         "Options:\n"
         "  -b N           Target uncompressed chunk size in KiB (default 128)\n"
-        "  -p N           Worker threads (0 = all logical CPUs, default)\n"
+        "  -p N           Worker threads for encoding and decoding\n"
+        "                 (0 = all logical CPUs, default)\n"
         "  -l N           Compression level 0..9 (default 6)\n"
         "      --cutoff N Single-shot threshold in KiB (default: same as -b)\n"
-        "      --filter F Row filter: 0..4, adaptive, or auto (default)\n"
+        "      --filter F Row filter: none, sub, up, average, paeth,\n"
+        "                 adaptive, entropy, bigrams, bigent, brute, or auto\n"
         "  -o FILE        Output path (alternative to positional OUTPUT)\n"
         "  -f             Overwrite an existing output file\n"
-        "  -v             Print chunk and size information\n"
+        "  -v             Print chunk, decode, and size information\n"
         "  -h, --help     Show this help\n"
         "  -V, --version  Show the version\n"
         "\n"
@@ -50,7 +52,8 @@ usage()
         "interlaced APNG is not supported.  The pixel data is re-filtered and\n"
         "recompressed; ancillary chunks and APNG frames are preserved.  Images\n"
         "with more than one chunk carry a private piBP chunk describing the\n"
-        "chunk layout.\n",
+        "chunk layout.  Input that already carries piBP is decoded chunk by\n"
+        "chunk using the same worker count as the encoder.\n",
         stdout);
 }
 
@@ -101,8 +104,24 @@ parse_filter(const char* text, int& filter)
         filter = 4;
         return true;
     }
+    if (std::strcmp(text, "entropy") == 0) {
+        filter = 7;
+        return true;
+    }
+    if (std::strcmp(text, "bigrams") == 0) {
+        filter = 8;
+        return true;
+    }
+    if (std::strcmp(text, "bigent") == 0) {
+        filter = 9;
+        return true;
+    }
+    if (std::strcmp(text, "brute") == 0) {
+        filter = 10;
+        return true;
+    }
     uint64_t value = 0;
-    if (!parse_u64(text, value) || value > 6) {
+    if (!parse_u64(text, value) || value > 10) {
         return false;
     }
     filter = static_cast<int>(value);
@@ -193,7 +212,7 @@ parse_options(int argc, char** argv, CliOptions& options)
                 return false;
             }
             if (!parse_filter(argv[index], options.encode.filter)) {
-                std::fprintf(stderr, "pibp: --filter must be 0..4, adaptive, or auto\n");
+                std::fprintf(stderr, "pibp: invalid --filter value '%s'\n", argv[index]);
                 return false;
             }
             continue;
@@ -273,11 +292,38 @@ main(int argc, char** argv)
 
     try {
         std::error_code error;
-        if (pibp::fs::exists(options.output, error) && !options.force) {
-            throw std::runtime_error("output exists (use -f to overwrite): "
+        const pibp::fs::file_status outputStatus =
+            pibp::fs::symlink_status(options.output, error);
+        if (error && error != std::errc::no_such_file_or_directory) {
+            throw std::runtime_error("cannot inspect output path: "
+                                     + error.message());
+        }
+        error.clear();
+        const bool outputExists =
+            outputStatus.type() != pibp::fs::file_type::not_found;
+        if (pibp::fs::is_symlink(outputStatus)) {
+            throw std::runtime_error("refusing to write to a symlink: "
                                      + options.output.string());
         }
-        const pibp::Image image = pibp::read_png(options.input);
+        if (outputExists) {
+            if (!options.force) {
+                throw std::runtime_error("output exists (use -f to overwrite): "
+                                         + options.output.string());
+            }
+            if (!pibp::fs::is_regular_file(outputStatus)) {
+                throw std::runtime_error("refusing to replace a non-regular file: "
+                                         + options.output.string());
+            }
+            std::error_code equivalentError;
+            if (pibp::fs::equivalent(options.input, options.output,
+                                     equivalentError)
+                && !equivalentError) {
+                throw std::runtime_error("input and output are the same file");
+            }
+        }
+        const pibp::Image image = pibp::read_png(
+            options.input,
+            pibp::ReadOptions{ options.encode.threads, options.encode.verbose });
         pibp::write_png(options.output, image, options.encode);
     } catch (const std::exception& exception) {
         std::fprintf(stderr, "pibp: %s\n", exception.what());

@@ -1,79 +1,86 @@
 # Developer benchmarks
 
 These measurements justify `pibp`'s encoder defaults and parameter choices:
-chunk size, single-shot cutoff, and filter search.  They are primarily useful
-when changing the encoder.  User-facing throughput, thread scaling, and
-comparison with other encoders are in [`benchmarks.md`](benchmarks.md).
+chunk size, single-shot cutoff, filter search, and allocator.  They are
+primarily useful when changing the encoder.  User-facing throughput, thread
+scaling, and comparison with other encoders are in
+[`benchmarks.md`](benchmarks.md).
 
 The hardware and measurement setup are the same as in
 [`benchmarks.md#setup`](benchmarks.md#setup): an AMD Ryzen 5 5600, tmpfs
-storage, zlib-ng 2.3.3, five measured runs with the best wall time, level 6,
-`--filter auto`, and `-p 0` (12 logical CPUs) unless stated otherwise.
+storage, pibp 0.2.0, zlib-ng 2.3.3, five measured runs with the best wall time,
+level 6, `--filter auto`, and `-p 0` (12 logical CPUs) unless stated otherwise.
+The test images are the 4130x3024 RGB photograph and its square crops described
+in [`benchmarks.md`](benchmarks.md).
 
 ## Chunk size
 
-### 5120x2880 RGB, 44.237 MB raw
+### 4130x3024 RGB, 37.467 MB raw
 
 | Configuration | Best ms | Median ms | MB/s | Output MB | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| -b 32 | 233.41 | 244.18 | 189.5 | 9.338 | 4.737 |
-| -b 64 | 241.60 | 242.52 | 183.1 | 9.200 | 4.808 |
-| -b 128 | 242.28 | 248.28 | 182.6 | 9.114 | 4.854 |
-| -b 256 | 238.95 | 254.89 | 185.1 | 9.071 | 4.877 |
-| -b 512 | 251.28 | 265.93 | 176.0 | 9.051 | 4.888 |
-| -b 1024 | 245.65 | 257.46 | 180.1 | 9.041 | 4.893 |
-| -b 2048 | 253.53 | 260.13 | 174.5 | 9.036 | 4.896 |
-| -b 4096 | 254.31 | 255.11 | 174.0 | 9.033 | 4.897 |
+| -b 32 | 282.31 | 283.28 | 132.7 | 19.801 | 1.892 |
+| -b 64 | 280.14 | 282.39 | 133.7 | 18.216 | 2.057 |
+| -b 128 | 282.17 | 283.67 | 132.8 | 17.366 | 2.157 |
+| -b 256 | 279.53 | 280.67 | 134.0 | 17.050 | 2.198 |
+| -b 512 | 284.99 | 291.24 | 131.5 | 16.850 | 2.224 |
+| -b 1024 | 288.10 | 290.95 | 130.0 | 16.752 | 2.237 |
+| -b 2048 | 307.27 | 310.71 | 121.9 | 16.731 | 2.239 |
+| -b 4096 | 315.05 | 317.37 | 118.9 | 16.706 | 2.243 |
 
-At this size the speed is nearly flat, while the ratio still improves with
-larger chunks.  128 KiB is within 0.7% of the 512 KiB ratio and within 4% of
-the fastest time.
+Speed is nearly flat up to 1 MiB, while ratio still improves with larger
+chunks.  128 KiB is within 1% of the 512 KiB time but 3.0% below its ratio on
+this detailed photograph; 512 KiB to 1 MiB are worth using when ratio matters.
 
 ### 512x512 RGB, 0.786 MB raw
 
 | Configuration | Best ms | Median ms | MB/s | Output MB | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| -b 32 | 6.44 | 6.94 | 122.1 | 0.123 | 6.369 |
-| -b 64 | 6.62 | 6.73 | 118.8 | 0.121 | 6.496 |
-| -b 128 | 7.55 | 8.28 | 104.2 | 0.120 | 6.577 |
-| -b 256 | 10.63 | 10.80 | 74.0 | 0.119 | 6.604 |
-| -b 512 | 16.01 | 16.61 | 49.1 | 0.119 | 6.622 |
-| -b 1024 | 22.04 | 22.52 | 35.7 | 0.119 | 6.633 |
-| -b 2048 | 21.22 | 21.82 | 37.1 | 0.119 | 6.633 |
-| -b 4096 | 21.30 | 22.19 | 36.9 | 0.119 | 6.633 |
+| -b 32 | 8.79 | 9.01 | 89.5 | 0.331 | 2.377 |
+| -b 64 | 9.02 | 9.52 | 87.2 | 0.321 | 2.453 |
+| -b 128 | 10.17 | 10.45 | 77.3 | 0.314 | 2.502 |
+| -b 256 | 13.46 | 13.60 | 58.4 | 0.311 | 2.527 |
+| -b 512 | 19.61 | 19.93 | 40.1 | 0.310 | 2.533 |
+| -b 1024 | 19.88 | 20.36 | 39.6 | 0.304 | 2.587 |
+| -b 2048 | 20.46 | 20.75 | 38.4 | 0.304 | 2.587 |
+| -b 4096 | 19.80 | 20.33 | 39.7 | 0.304 | 2.587 |
 
 With only 786 KiB of data, a 512 KiB chunk size leaves most workers idle and
-runs at 49 MB/s.  128 KiB keeps all cores busy and is within 1% of the 512 KiB
-ratio; 64 KiB is slightly faster but costs about 1% in ratio.
+runs at 40 MB/s.  128 KiB keeps all cores busy and is within 1.2% of the
+512 KiB ratio; 64 KiB is slightly faster but costs about 2% in ratio.
 
 ### 1024x1024 RGB, 3.146 MB raw
 
 | Configuration | Best ms | Median ms | MB/s | Output MB | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| -b 32 | 22.83 | 23.03 | 137.8 | 0.561 | 5.610 |
-| -b 64 | 23.50 | 24.09 | 133.9 | 0.549 | 5.726 |
-| -b 128 | 22.97 | 23.64 | 136.9 | 0.544 | 5.785 |
-| -b 256 | 22.88 | 25.43 | 137.5 | 0.541 | 5.812 |
-| -b 512 | 26.25 | 30.60 | 119.9 | 0.540 | 5.828 |
-| -b 1024 | 41.29 | 41.70 | 76.2 | 0.539 | 5.837 |
-| -b 2048 | 66.26 | 67.17 | 47.5 | 0.539 | 5.839 |
-| -b 4096 | 92.15 | 93.66 | 34.1 | 0.538 | 5.843 |
+| -b 32 | 29.21 | 29.36 | 107.7 | 1.478 | 2.128 |
+| -b 64 | 29.49 | 30.16 | 106.7 | 1.405 | 2.238 |
+| -b 128 | 29.40 | 29.95 | 107.0 | 1.361 | 2.312 |
+| -b 256 | 29.61 | 29.80 | 106.2 | 1.344 | 2.341 |
+| -b 512 | 32.87 | 33.23 | 95.7 | 1.333 | 2.360 |
+| -b 1024 | 42.38 | 42.85 | 74.2 | 1.326 | 2.372 |
+| -b 2048 | 58.17 | 58.23 | 54.1 | 1.324 | 2.376 |
+| -b 4096 | 71.85 | 72.94 | 43.8 | 1.322 | 2.379 |
+
+128 KiB is 12% faster than 512 KiB and 44% faster than 1 MiB, at 2.0% and
+2.5% lower ratio respectively.
 
 ### 2048x2048 RGB, 12.583 MB raw
 
 | Configuration | Best ms | Median ms | MB/s | Output MB | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| -b 32 | 71.18 | 71.51 | 176.8 | 2.365 | 5.319 |
-| -b 64 | 70.09 | 75.21 | 179.5 | 2.324 | 5.415 |
-| -b 128 | 74.64 | 75.17 | 168.6 | 2.298 | 5.475 |
-| -b 256 | 75.38 | 86.05 | 166.9 | 2.288 | 5.500 |
-| -b 512 | 73.27 | 75.28 | 171.7 | 2.281 | 5.515 |
-| -b 1024 | 72.86 | 76.16 | 172.7 | 2.279 | 5.522 |
-| -b 2048 | 89.27 | 90.95 | 140.9 | 2.277 | 5.525 |
-| -b 4096 | 141.27 | 143.39 | 89.1 | 2.277 | 5.527 |
+| -b 32 | 102.24 | 102.94 | 123.1 | 6.931 | 1.815 |
+| -b 64 | 102.57 | 103.25 | 122.7 | 6.572 | 1.914 |
+| -b 128 | 103.00 | 105.40 | 122.2 | 6.411 | 1.963 |
+| -b 256 | 105.81 | 106.80 | 118.9 | 6.318 | 1.992 |
+| -b 512 | 103.59 | 104.81 | 121.5 | 6.283 | 2.003 |
+| -b 1024 | 108.33 | 109.62 | 116.2 | 6.261 | 2.010 |
+| -b 2048 | 118.04 | 119.86 | 106.6 | 6.251 | 2.013 |
+| -b 4096 | 148.89 | 149.22 | 84.5 | 6.246 | 2.015 |
 
-The default is **128 KiB**.  It keeps medium images parallel and costs about
-0.7% in ratio on large images compared with 512 KiB.
+The default is **128 KiB**.  It keeps medium images parallel and is within
+1–2% of the 512 KiB ratio on them, at a cost of about 3% on the large detailed
+photograph.  Use a larger `-b` when ratio matters more than throughput.
 
 ## Single-shot cutoff
 
@@ -83,55 +90,98 @@ the chunked path (`-b 64 --cutoff 0`) for square crops.  The chunked path uses
 
 | Image | Raw MB | One-shot ms | Chunked 1T ms | Chunked auto ms | Speedup |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 128x128 | 0.049 | 2.49 | 2.42 | 2.31 | 1.08× |
-| 256x256 | 0.197 | 7.60 | 13.45 | 5.18 | 1.47× |
-| 512x512 | 0.786 | 21.63 | 26.79 | 7.45 | 2.90× |
-| 1024x1024 | 3.146 | 93.34 | 91.72 | 23.20 | 4.02× |
-| 2048x2048 | 12.583 | 351.76 | 356.12 | 73.23 | 4.80× |
+| 128x128 | 0.049 | 2.11 | 2.15 | 2.21 | 0.95x |
+| 256x256 | 0.197 | 7.73 | 10.94 | 4.96 | 1.56x |
+| 512x512 | 0.786 | 19.86 | 26.45 | 9.09 | 2.19x |
+| 1024x1024 | 3.146 | 71.62 | 79.81 | 29.48 | 2.43x |
+| 2048x2048 | 12.583 | 266.79 | 267.30 | 102.20 | 2.61x |
 
-Below roughly 128 KiB the chunked and one-shot paths are indistinguishable.
-Above it, splitting quickly wins.  The default cutoff is therefore **128 KiB**,
+At 128x128 the one-shot and chunked paths are within noise.  By 256x256 the
+chunked path is 1.56x faster, and the advantage grows to 2.2–2.6x for the
+larger crops.  The default cutoff is therefore **128 KiB** of filtered data,
 matching the default chunk size.
 
 ## Filter search
 
 The automatic filter mode samples boundary rows from chunks spread across the
 image plus a few contiguous blocks, compresses the sample with each candidate
-strategy, and applies the smallest result to the whole image.  The full
-six-way trial would be too expensive on large images.
+strategy, and applies the smallest result to the whole image.  The candidates
+are the six fast strategies: None, Sub, Up, Average, Paeth, and adaptive MinSum.
+The sample is capped at 256 KiB, and the sample compression level is capped at
+6, 5, or 4 for images above 16 MiB or 64 MiB of filtered data.  A full six-way
+trial would be too expensive on large images.
 
-A real-world check used 375 PNG files copied from the home directory into
-tmpfs (193 MiB total).  374 encoded correctly and round-tripped through
-Pillow, including four Adam7 interlaced files that were written back as
-progressive images; one original file was truncated before the final
-IDAT/IEND.
+A real-world check used 80 PNG files copied from the home directory into tmpfs
+(1.41 GB of raw pixel data).  All 80 encoded correctly and round-tripped
+through Pillow.
 
-Filter search was evaluated on 105 images with at least 200 KiB of raw pixels.
-Output sizes are deterministic; timings used the best of two runs for `auto`
-and `sub` and one run for the other strategies.  The selected strategies were:
+Filter search was evaluated on the 74 images with at least 200 KiB of raw
+pixels.  Output sizes are deterministic; timings used the best of two runs for
+`auto` and `sub` and one run for the other strategies.  The selected strategies
+were:
 
 | Strategy | Files |
 | --- | ---: |
-| None | 49 |
-| adaptive | 29 |
-| Up | 12 |
-| Paeth | 9 |
-| Sub | 5 |
+| None | 12 |
+| adaptive | 32 |
+| Up | 8 |
+| Paeth | 20 |
+| Sub | 1 |
 | Average | 1 |
 
 Compared with always using Sub:
 
-- median output-size improvement: **13.3%**
-- mean improvement: 20.1%
-- best case: 4.13× smaller
-- worst case: 15.9% larger (7 of 105 files were worse than Sub)
+- median output-size improvement: **8.4%**
+- mean improvement: 10.5%
+- best case: 1.45x smaller
+- worst case: 0.2% larger (1 of 74 files was worse than Sub)
 
-The search matched the best of the six fixed/adaptive strategies on 72 of the
-105 files.  The remaining differences were usually small; sample-based
-selection is not a global optimum, particularly when an image mixes large flat
-areas with detailed regions.  Search overhead measured against `--filter sub`
-was 1.0 ms median, 3.5 ms mean, and 50.7 ms worst case.  Images below 64 KiB
-of filtered data skip the search and use Sub.
+The search matched the best of the six fixed/adaptive strategies on 49 of the
+74 files.  The remaining differences were usually small; sample-based selection
+is not a global optimum, particularly when an image mixes large flat areas with
+detailed regions.  The auto path was 7.0 ms slower than `--filter sub` per file
+at the median, 11.7 ms at the mean, and 35.8 ms in the worst case.  Images below
+64 KiB of filtered data skip the search and use Sub.
+
+### Opt-in filter strategies
+
+The oxipng-style strategies are available but are not part of `auto`.  A
+single run over all 80 corpus files produced:
+
+| Strategy | Total output MB | vs auto | Files smaller | Files larger | Time | vs auto |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| auto | 486.594 | — | — | — | 10.1 s | 1.00x |
+| bigrams | 486.044 | -0.113% | 54 | 19 | 11.1 s | 1.10x |
+| bigent | 485.979 | -0.126% | 55 | 18 | 12.2 s | 1.21x |
+| entropy | 488.327 | +0.356% | 40 | 33 | 10.4 s | 1.03x |
+| brute | 487.219 | +0.128% | 45 | 29 | 17.7 s | 1.76x |
+
+The "files smaller/larger" counts are over the 74 qualified images; files with
+identical sizes are omitted from those two columns.  Only
+`bigrams` and `bigent` reduce total output, by about 0.11–0.13%, at 10–21% more
+total encoding time; `entropy` and `brute` are slightly larger overall.  `auto`
+therefore stays on the six fast strategies.
+
+## Allocator
+
+Static musl builds were made with Zig 0.15.2, with and without mimalloc.
+Five runs were measured; the table shows the best wall time and peak RSS from
+`wait4`.  The decode row uses a 303-chunk `piBP` file at 12 threads.
+
+| Workload | musl ms | musl+mimalloc ms | Speedup | musl RSS MiB | mimalloc RSS MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| large auto | 294.4 | 263.3 | 1.12x | 91.0 | 127.0 |
+| medium auto | 87.2 | 78.9 | 1.11x | 27.7 | 51.0 |
+| crop1024 auto | 30.0 | 25.6 | 1.17x | 11.8 | 19.0 |
+| 063 auto | 10.4 | 6.9 | 1.50x | 13.2 | 23.0 |
+| large sub, `-p 1` | 846.6 | 780.6 | 1.08x | 91.0 | 129.0 |
+| decode `piBP`, `-p 12` | 29.5 | 26.4 | 1.12x | 90.4 | 121.0 |
+
+Mimalloc helps most on small images and parallel decoding, at a cost of roughly
+7–38 MiB extra peak RSS.  On glibc the same comparison gave only 1.01–1.09x
+(large auto 283.0 to 274.5 ms, crop1024 29.5 to 27.0 ms), so the built-in
+allocator is fine there.  `make musl` enables mimalloc by default;
+`MUSL_MIMALLOC=0` disables it.
 
 ## Reproducing
 
@@ -142,3 +192,6 @@ python3 bench/sweep.py --pibp build/pibp --mode b --reps 5 image.png
 python3 bench/sweep.py --pibp build/pibp --mode cutoff --reps 5 image.png
 python3 bench/sweep.py --pibp build/pibp --mode threads --reps 5 image.png
 ```
+
+The filter and allocator measurements used the same binary with
+`-p 0 --filter auto` (or `sub`) and `-f`.

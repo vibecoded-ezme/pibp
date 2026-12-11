@@ -1,0 +1,4 @@
+#!/bin/sh
+# Let CMake use Zig as a musl-targeted C compiler.
+: "${ZIG:=zig}"
+exec "$ZIG" cc -target x86_64-linux-musl "$@"

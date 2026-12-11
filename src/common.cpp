@@ -3,11 +3,20 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <thread>
 
 #include <zlib.h>
 
 namespace pibp
 {
+size_t
+thread_count(size_t requested)
+{
+    const size_t hardware = std::max<size_t>(1, std::thread::hardware_concurrency());
+    const size_t value = requested == 0 ? hardware : requested;
+    return std::min(MAX_THREADS, std::max<size_t>(1, value));
+}
+
 uint32_t
 crc32_bytes(uint32_t crc, const void* data, size_t size)
 {
@@ -31,34 +40,6 @@ write_all(FILE* file, const void* data, size_t size)
         bytes += written;
         size -= written;
     }
-}
-
-std::vector<uint8_t>
-read_file(const fs::path& path)
-{
-    std::error_code error;
-    const uint64_t size = fs::file_size(path, error);
-    if (error) {
-        throw std::runtime_error("cannot stat '" + path.string() + "': " + error.message());
-    }
-    if (size > (1ULL << 34)) {
-        throw std::runtime_error("input is too large");
-    }
-    std::vector<uint8_t> data(static_cast<size_t>(size));
-    FILE* file = std::fopen(path.string().c_str(), "rb");
-    if (file == nullptr) {
-        throw std::runtime_error("cannot open '" + path.string() + "': " + std::strerror(errno));
-    }
-    try {
-        if (!data.empty() && std::fread(data.data(), 1, data.size(), file) != data.size()) {
-            throw std::runtime_error("cannot read '" + path.string() + "'");
-        }
-        std::fclose(file);
-    } catch (...) {
-        std::fclose(file);
-        throw;
-    }
-    return data;
 }
 
 std::string

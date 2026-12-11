@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.17)
-project(pibp VERSION 0.1.0 LANGUAGES C CXX)
+project(pibp VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -13,6 +13,11 @@ option(PIBP_STATIC "Link a fully static executable where supported" OFF)
 option(PIBP_NATIVE "Compile with -march=native" OFF)
 option(PIBP_LTO "Enable interprocedural optimization" OFF)
 option(PIBP_SANITIZE "Enable AddressSanitizer/UBSan" OFF)
+option(PIBP_MIMALLOC "Use mimalloc as the process allocator" OFF)
+
+if(PIBP_MIMALLOC AND PIBP_SANITIZE)
+  message(FATAL_ERROR "pibp: PIBP_MIMALLOC cannot be combined with sanitizers")
+endif()
 
 find_package(Threads REQUIRED)
 
@@ -52,6 +57,23 @@ FetchContent_Declare(zlibng
   GIT_TAG 12731092979c6d07f42da27da673a9f6c7b13586)
 FetchContent_MakeAvailable(zlibng)
 
+if(PIBP_MIMALLOC)
+  set(MI_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+  set(MI_BUILD_STATIC ON CACHE BOOL "" FORCE)
+  set(MI_BUILD_OBJECT OFF CACHE BOOL "" FORCE)
+  set(MI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  set(MI_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+  set(MI_OVERRIDE ON CACHE BOOL "" FORCE)
+  set(MI_OVERRIDE_CXX ON CACHE BOOL "" FORCE)
+  if(PIBP_NATIVE)
+    set(MI_OPT_ARCH "OFF" CACHE STRING "" FORCE)
+  endif()
+  FetchContent_Declare(mimalloc
+    GIT_REPOSITORY https://github.com/microsoft/mimalloc.git
+    GIT_TAG a959ed113802407dfc01bc6a53a5a60fc6ec6f54)
+  FetchContent_MakeAvailable(mimalloc)
+endif()
+
 configure_file(config/pibp_version.h.in
                "${CMAKE_CURRENT_BINARY_DIR}/include/pibp_version.h" @ONLY)
 
@@ -68,6 +90,10 @@ target_include_directories(pibp SYSTEM PRIVATE
   "${zlibng_BINARY_DIR}"
   "${zlibng_SOURCE_DIR}")
 target_link_libraries(pibp PRIVATE Threads::Threads zlibstatic)
+if(PIBP_MIMALLOC)
+  target_link_libraries(pibp PRIVATE mimalloc-static)
+  target_include_directories(pibp SYSTEM PRIVATE "${mimalloc_SOURCE_DIR}/include")
+endif()
 if(UNIX AND NOT APPLE)
   target_link_libraries(pibp PRIVATE m)
 endif()
