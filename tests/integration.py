@@ -311,6 +311,15 @@ def main():
         with open(os.path.join(work, "rgb.png"), "wb") as handle:
             handle.write(rgb)
 
+        # A row wider than 64 KiB exercises the unpacked bigram fallback.
+        wide_width = 22000
+        wide_rows = [bytes((i * 13 + y * 7) & 0xFF
+                           for i in range(wide_width * 3))
+                     for y in range(2)]
+        wide_raw = b"".join(wide_rows)
+        with open(os.path.join(work, "wide.png"), "wb") as handle:
+            handle.write(make_png(wide_width, 2, 8, 2, wide_rows))
+
         # A larger image exercises the filter-strategy search.
         search_rows = [rgb_row(y, 512) for y in range(512)]
         search_png = make_png(512, 512, 8, 2, search_rows)
@@ -456,6 +465,42 @@ def main():
                         extras=[(b"tEXt", b"Comment\x00keep me")])
         with open(os.path.join(work, "meta.png"), "wb") as handle:
             handle.write(meta)
+
+        # Safe-to-copy ancillary chunks survive; unsafe-to-copy chunks that
+        # pibp does not interpret are dropped.
+        mixed = make_png(32, 32, 8, 2, meta_rows,
+                         extras=[(b"vpAg", b"keep-before"),
+                                 (b"vpAG", b"drop-before"),
+                                 (b"gAMA", struct.pack(">I", 45455))])
+        mixed_parts = [PNG_SIG]
+        for kind, payload in parse_chunks(mixed):
+            if kind == b"IEND":
+                mixed_parts.append(make_chunk(b"vpAg", b"keep-after"))
+                mixed_parts.append(make_chunk(b"vpAG", b"drop-after"))
+            mixed_parts.append(make_chunk(kind, payload))
+        mixed = b"".join(mixed_parts)
+        with open(os.path.join(work, "mixed.png"), "wb") as handle:
+            handle.write(mixed)
+
+        # Standard unsafe-to-copy color chunks are dropped by default and
+        # preserved with --keep-safe; unknown unsafe chunks stay dropped.
+        color_meta_chunks = [
+            (b"cHRM", struct.pack(">8I", 31270, 32900, 64000, 33000,
+                                  30000, 60000, 15000, 6000)),
+            (b"gAMA", struct.pack(">I", 45455)),
+            (b"iCCP", b"icc\x00\x00" + zlib.compress(b"test profile")),
+            (b"sBIT", bytes([8, 8, 8])),
+            (b"sRGB", b"\x00"),
+            (b"cICP", bytes([9, 16, 0, 1])),
+            (b"vpAg", b"safe"),
+            (b"vpAG", b"unknown-unsafe"),
+            (b"dSIG", b"signature"),
+        ]
+        color_meta = make_png(32, 32, 8, 2, meta_rows,
+                              extras=color_meta_chunks)
+        color_meta_path = os.path.join(work, "color-meta.png")
+        with open(color_meta_path, "wb") as handle:
+            handle.write(color_meta)
 
         rgb_path = os.path.join(work, "rgb.png")
         multi_path = os.path.join(work, "rgb-multi.png")
@@ -627,7 +672,8 @@ def main():
         for name, data in (("rgba", rgba), ("gray16", gray16),
                            ("palette", palette_png), ("pal4", pal4),
                            ("graya", graya), ("rgb16", rgb16),
-                           ("onebit", onebit), ("meta", meta)):
+                           ("onebit", onebit), ("meta", meta),
+                           ("mixed", mixed)):
             src = os.path.join(work, name + ".png")
             dst = os.path.join(work, name + "-out.png")
             run(binary, ["-b", "4", "-f", src, dst])
@@ -642,6 +688,43 @@ def main():
         texts = [payload for kind, payload in meta_out["chunks"] if kind == b"tEXt"]
         check(texts == [b"Comment\x00keep me"], "tEXt chunk preserved")
 
+        mixed_out = decode_png(
+            open(os.path.join(work, "mixed-out.png"), "rb").read())
+        mixed_chunks = [(kind, payload) for kind, payload in mixed_out["chunks"]
+                        if kind in (b"vpAg", b"vpAG", b"gAMA")]
+        check(mixed_chunks == [(b"vpAg", b"keep-before"),
+                               (b"vpAg", b"keep-after")],
+              "only safe-to-copy ancillary chunks are preserved")
+
+        color_default = os.path.join(work, "color-meta-default.png")
+        color_kept = os.path.join(work, "color-meta-kept.png")
+        run(binary, ["-b", "4", "-p", "1", "-f", color_meta_path,
+                     color_default])
+        run(binary, ["-b", "4", "-p", "1", "--keep-safe", "-f",
+                     color_meta_path, color_kept])
+        color_kept_types = [b"cHRM", b"gAMA", b"iCCP", b"sBIT", b"sRGB",
+                            b"cICP"]
+        default_chunks = [(kind, payload) for kind, payload in
+                          decode_png(open(color_default, "rb").read())["chunks"]
+                          if kind in color_kept_types + [b"vpAg", b"vpAG",
+                                                          b"dSIG"]]
+        check(default_chunks == [(b"vpAg", b"safe")],
+              "--keep-safe off drops unsafe color chunks")
+        kept = decode_png(open(color_kept, "rb").read())
+        kept_chunks = [(kind, payload) for kind, payload in kept["chunks"]
+                       if kind in color_kept_types + [b"vpAg", b"vpAG",
+                                                       b"dSIG"]]
+        check(kept_chunks == [chunk for chunk in color_meta_chunks
+                              if chunk[0] in color_kept_types + [b"vpAg"]],
+              "--keep-safe preserves standard unsafe color chunks")
+        check(kept["raw"] == b"".join(meta_rows),
+              "--keep-safe round trip")
+
+        palette_out = decode_png(
+            open(os.path.join(work, "palette-out.png"), "rb").read())
+        check(any(kind == b"tRNS" for kind, _ in palette_out["chunks"]),
+              "tRNS chunk preserved")
+
         # Every filter mode decodes to the same pixels.
         for mode in ("0", "1", "2", "3", "4", "adaptive", "entropy",
                      "bigrams", "bigent", "brute", "auto", "runlength",
@@ -650,6 +733,36 @@ def main():
             run(binary, ["-b", "4", "--filter", mode, "-f", rgb_path, dst])
             decoded = decode_png(open(dst, "rb").read())
             check(decoded["raw"] == rgb_raw, f"filter {mode} round trip")
+
+        # Wide rows take the unpacked bigram path on both sides of 64 KiB.
+        for mode in ("bigrams", "bigent", "conditionalentropy"):
+            dst = os.path.join(work, f"wide-{mode}.png")
+            run(binary, ["-b", "128", "-p", "1", "--filter", mode, "-f",
+                         os.path.join(work, "wide.png"), dst])
+            decoded = decode_png(open(dst, "rb").read())
+            check(decoded["raw"] == wide_raw, f"wide filter {mode} round trip")
+
+        # Rows of repeated pixels filter to long runs of identical bigrams,
+        # which exercises the two-at-a-time packed counting path.
+        solid_width, solid_height = 48, 48
+        solid_rows = [bytes([0x00, 0x7F, 0xFF]) * solid_width
+                      for _ in range(solid_height // 2)]
+        solid_rows += [bytes([0x5A]) * (solid_width * 3)
+                       for _ in range(solid_height - solid_height // 2)]
+        solid_raw = b"".join(solid_rows)
+        solid_path = os.path.join(work, "solid.png")
+        with open(solid_path, "wb") as handle:
+            handle.write(make_png(solid_width, solid_height, 8, 2, solid_rows))
+        solid_outputs = []
+        for threads in ("1", "4"):
+            dst = os.path.join(work, f"solid-bigent-{threads}.png")
+            run(binary, ["-b", "8", "-p", threads, "--filter", "bigent",
+                         "-f", solid_path, dst])
+            decoded = decode_png(open(dst, "rb").read())
+            check(decoded["raw"] == solid_raw, "solid bigent round trip")
+            solid_outputs.append(open(dst, "rb").read())
+        check(solid_outputs[0] == solid_outputs[1],
+              "solid bigent output is thread-count independent")
 
         # oxipng-compatible numbers select the same strategies as the names.
         for number, name in (("0", "none"), ("1", "sub"), ("2", "up"),
@@ -706,6 +819,64 @@ def main():
                   f"{name} expands to {','.join(modes)}")
             check(os.path.getsize(preset_path) == min(sizes),
                   f"{name} keeps the smallest of its candidates")
+
+        # lz77 and lz77entropy share one greedy parse when both are selected.
+        pair_image = os.path.join(work, "search.png")
+        pair_sizes = {}
+        for mode in ("12", "13"):
+            dst = os.path.join(work, f"pair-{mode}.png")
+            run(binary, ["-b", "32", "-p", "2", "--filter", mode, "-f",
+                         pair_image, dst])
+            pair_sizes[mode] = os.path.getsize(dst)
+            check(decode_png(open(dst, "rb").read())["raw"]
+                  == b"".join(search_rows), f"lz77 pair {mode} round trip")
+        expected_pair = min(pair_sizes.values())
+        if pair_sizes["12"] < pair_sizes["13"]:
+            pair_winner = "12"
+        elif pair_sizes["13"] < pair_sizes["12"]:
+            pair_winner = "13"
+        else:
+            pair_winner = None
+        for spec in ("12,13", "13,12"):
+            dst = os.path.join(work, f"pair-{spec.replace(',', '-')}.png")
+            run(binary, ["-b", "32", "-p", "2", "--filter", spec, "-f",
+                         pair_image, dst])
+            check(os.path.getsize(dst) == expected_pair,
+                  "lz77 pair keeps the smallest candidate")
+            check(decode_png(open(dst, "rb").read())["raw"]
+                  == b"".join(search_rows), f"lz77 pair {spec} round trip")
+            if pair_winner is not None:
+                check(open(dst, "rb").read()
+                      == open(os.path.join(work, f"pair-{pair_winner}.png"),
+                              "rb").read(),
+                      f"lz77 pair {spec} reuses parser decisions")
+
+        # bigrams, bigent and conditionalentropy share one pair-count pass.
+        family_sizes = {}
+        for mode in ("7", "8", "11"):
+            dst = os.path.join(work, f"family-{mode}.png")
+            run(binary, ["-b", "32", "-p", "2", "--filter", mode, "-f",
+                         pair_image, dst])
+            family_sizes[mode] = os.path.getsize(dst)
+            check(decode_png(open(dst, "rb").read())["raw"]
+                  == b"".join(search_rows), f"bigram family {mode} round trip")
+        for spec in ("7,8", "7,11", "8,11", "7,8,11", "11,8,7"):
+            members = spec.split(",")
+            dst = os.path.join(work, f"family-{spec.replace(',', '-')}.png")
+            run(binary, ["-b", "32", "-p", "2", "--filter", spec, "-f",
+                         pair_image, dst])
+            best_size = min(family_sizes[mode] for mode in members)
+            check(os.path.getsize(dst) == best_size,
+                  f"bigram family {spec} keeps the smallest candidate")
+            check(decode_png(open(dst, "rb").read())["raw"]
+                  == b"".join(search_rows), f"bigram family {spec} round trip")
+            winners = [mode for mode in members
+                       if family_sizes[mode] == best_size]
+            if len(winners) == 1:
+                check(open(dst, "rb").read()
+                      == open(os.path.join(work, f"family-{winners[0]}.png"),
+                              "rb").read(),
+                      f"bigram family {spec} reuses score decisions")
 
         # "best" was removed in favour of "fast" and "good".
         run(binary, ["--filter", "best", "-f", rgb_path,

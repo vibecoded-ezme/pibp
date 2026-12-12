@@ -9,7 +9,11 @@ standard zlib stream.
 
 - **Reader** (`src/png_read.cpp`): validates the chunk structure, inflates and
   unfilters the default image, de-interlaces Adam7 input, and preserves
-  ancillary and APNG chunks.  A valid `piBP` chunk selects the parallel decoder.
+  safe-to-copy ancillary chunks plus the APNG chunks.  Unsafe-to-copy chunks
+  that pibp does not interpret are dropped; `--keep-safe` retains the standard
+  color chunks (`cHRM`, `gAMA`, `iCCP`, `sBIT`, `sRGB`, `cICP`) whose meaning
+  does not depend on the compressed byte stream.  A valid `piBP` chunk selects
+  the parallel decoder.
 - **Chunk planner** (`src/png_write.cpp`): groups scanlines into independent
   blocks of roughly `-b` bytes of filtered data.
 - **Filter selector** (`src/png_write.cpp`): chooses one row filter per row, or
@@ -59,7 +63,10 @@ Additional opt-in selectors still emit only standard PNG filter bytes `0`–`4`;
 they differ only in how the row filter is chosen.  See
 [experimental filters](experimental-filters.md) for their definitions and
 measurements.  The `lz77` and `lz77entropy` selectors estimate DEFLATE match
-coverage and symbol cost; they do not change the PNG format.
+coverage and symbol cost; they do not change the PNG format.  When several
+related selectors are requested, the expensive analysis is shared: `lz77` and
+`lz77entropy` reuse one greedy parse, and `bigrams`, `bigent`, and
+`conditionalentropy` reuse one bigram-count pass.
 
 The first row of each chunk is restricted to `None`/`Sub` for every strategy,
 so all filters remain independently decodable.

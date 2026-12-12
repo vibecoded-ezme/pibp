@@ -6,6 +6,7 @@
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -57,6 +58,38 @@ bool
 is_critical(const std::array<char, 4>& type)
 {
     return type[0] >= 'A' && type[0] <= 'Z';
+}
+
+bool
+is_safe_to_copy(const std::array<char, 4>& type)
+{
+    // An uppercase fourth letter means the chunk is unsafe to copy when the
+    // image data changes.  pibp re-encodes the image, so only chunks it
+    // explicitly understands may bypass this check.
+    return type[3] >= 'a' && type[3] <= 'z';
+}
+
+// Standard unsafe-to-copy color chunks whose meaning depends only on the
+// decoded samples, color type, and bit depth, all of which pibp preserves.
+// They stay valid after a lossless re-encode, so --keep-safe may retain them.
+// Digital signatures, palettes, and unknown or private chunks stay dropped.
+bool
+is_standard_chunk_safe_to_keep(const std::array<char, 4>& type)
+{
+    static constexpr std::array<std::array<char, 4>, 6> TYPES{ {
+        { 'c', 'H', 'R', 'M' },
+        { 'g', 'A', 'M', 'A' },
+        { 'i', 'C', 'C', 'P' },
+        { 's', 'B', 'I', 'T' },
+        { 's', 'R', 'G', 'B' },
+        { 'c', 'I', 'C', 'P' },
+    } };
+    for (const std::array<char, 4>& candidate : TYPES) {
+        if (candidate == type) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool
@@ -439,7 +472,7 @@ decode_chunked(const Image& image,
     const uint8_t bytesPerPixel = static_cast<uint8_t>(
         std::max<size_t>(1, (static_cast<size_t>(image.channels) * image.bitDepth
                              + 7U) / 8U));
-    std::vector<uint8_t> filtered(filteredSize);
+    std::unique_ptr<uint8_t[]> filtered(new uint8_t[filteredSize]);
     std::vector<uint32_t> adlers(groups.size(), 0);
     raw.assign(image.rowBytes * static_cast<size_t>(image.height), 0);
 
@@ -452,7 +485,7 @@ decode_chunked(const Image& image,
             const DecodeGroup& group = groups[i];
             if (!inflate_group(compressed.data() + group.compressedOffset,
                                group.compressedSize,
-                               filtered.data() + group.filteredOffset,
+                               filtered.get() + group.filteredOffset,
                                group.uncompressedSize,
                                i + 1 == groups.size())) {
                 failed.store(true);
@@ -465,11 +498,11 @@ decode_chunked(const Image& image,
                 return;
             }
             uLong adler = adler32(0L, Z_NULL, 0);
-            adler = adler32(adler, filtered.data() + group.filteredOffset,
+            adler = adler32(adler, filtered.get() + group.filteredOffset,
                             static_cast<uInt>(group.uncompressedSize));
             adlers[i] = static_cast<uint32_t>(adler);
             try {
-                unfilter(filtered.data() + group.filteredOffset, image.rowBytes,
+                unfilter(filtered.get() + group.filteredOffset, image.rowBytes,
                          group.rows, bytesPerPixel,
                          raw.data() + static_cast<size_t>(group.startRow)
                              * image.rowBytes);
@@ -604,6 +637,8 @@ read_png(const fs::path& path, const ReadOptions& options)
     std::vector<uint8_t> pibpData;
     uint64_t ancillaryBytes = 0;
     size_t chunkCount = 0;
+    std::array<PassLayout, 7> passes{};
+    uint64_t filteredSize = 0;
 
     while (!sawEnd) {
         if (++chunkCount > MAX_PNG_CHUNKS) {
@@ -637,7 +672,7 @@ read_png(const fs::path& path, const ReadOptions& options)
             idatSizes.push_back(length);
             const size_t start = compressed.size();
             compressed.resize(start + length);
-            std::array<uint8_t, 64U * 1024U> buffer{};
+            std::array<uint8_t, 64U * 1024U> buffer;
             size_t left = length;
             size_t offset = start;
             while (left != 0) {
@@ -714,13 +749,12 @@ read_png(const fs::path& path, const ReadOptions& options)
             if (rowBytes > MAX_RAW_BYTES / image.height) {
                 throw std::runtime_error("PNG pixel data is too large");
             }
-            uint64_t filteredSize = static_cast<uint64_t>(image.height) * (rowBytes + 1U);
+            filteredSize = static_cast<uint64_t>(image.height) * (rowBytes + 1U);
             if (image.interlace == 1) {
                 // Adam7 transmits seven reduced images.  Their total size is
                 // close to, but normally slightly larger than, one raster.
-                const std::array<PassLayout, 7> passes =
-                    adam7_layout(image.width, image.height, image.bitDepth,
-                                 image.channels);
+                passes = adam7_layout(image.width, image.height, image.bitDepth,
+                                      image.channels);
                 filteredSize = 0;
                 for (const PassLayout& pass : passes) {
                     if (pass.width == 0 || pass.height == 0) {
@@ -864,9 +898,21 @@ read_png(const fs::path& path, const ReadOptions& options)
             }
             if (sawIdat) {
                 afterIdat = true;
-                image.after.push_back(std::move(chunk));
-            } else {
+            }
+            // PLTE, tRNS, acTL, fcTL, and fdAT are handled above because pibp
+            // understands them.  Every other unsafe-to-copy chunk may depend
+            // on the original encoding, so it is dropped unless --keep-safe
+            // recognizes it as standard color metadata that stays valid when
+            // only the compressed representation changes.
+            if (!is_safe_to_copy(chunk.type)
+                && !(options.keepSafe
+                     && is_standard_chunk_safe_to_keep(chunk.type))) {
+                continue;
+            }
+            if (!sawIdat) {
                 image.before.push_back(std::move(chunk));
+            } else {
+                image.after.push_back(std::move(chunk));
             }
         }
     }
@@ -892,26 +938,7 @@ read_png(const fs::path& path, const ReadOptions& options)
     if (compressed.empty()) {
         throw std::runtime_error("PNG has empty IDAT data");
     }
-    uint64_t expectedFiltered = 0;
-    std::array<PassLayout, 7> passes{};
-    if (image.interlace == 1) {
-        passes = adam7_layout(image.width, image.height, image.bitDepth,
-                              image.channels);
-        for (const PassLayout& pass : passes) {
-            if (pass.width == 0 || pass.height == 0) {
-                continue;
-            }
-            expectedFiltered += static_cast<uint64_t>(pass.height)
-                * (static_cast<uint64_t>(pass.rowBytes) + 1U);
-        }
-    } else {
-        expectedFiltered = static_cast<uint64_t>(image.height)
-            * (static_cast<uint64_t>(image.rowBytes) + 1U);
-    }
-    if (expectedFiltered > MAX_FILTERED_BYTES) {
-        throw std::runtime_error("PNG filtered data is too large");
-    }
-    const size_t filteredSize = static_cast<size_t>(expectedFiltered);
+    const size_t filteredBytes = static_cast<size_t>(filteredSize);
 
     if (sawPibp) {
         if (pibpData.empty()) {
@@ -924,7 +951,7 @@ read_png(const fs::path& path, const ReadOptions& options)
         std::vector<uint8_t> decoded;
         size_t decodedChunks = 0;
         if (!decode_chunked(image, compressed, idatSizes, pibpData,
-                            filteredSize, thread_count(options.threads),
+                            filteredBytes, thread_count(options.threads),
                             decoded, decodedChunks)) {
             throw std::runtime_error("invalid or corrupt piBP metadata");
         }
@@ -936,32 +963,31 @@ read_png(const fs::path& path, const ReadOptions& options)
         return image;
     }
 
-    std::vector<uint8_t> filtered(filteredSize + 1);
+    std::unique_ptr<uint8_t[]> filtered(new uint8_t[filteredBytes + 1]);
     z_stream zs{};
     if (inflateInit(&zs) != Z_OK) {
         throw std::runtime_error("cannot initialize zlib");
     }
     zs.next_in = compressed.data();
     zs.avail_in = static_cast<uInt>(compressed.size());
-    zs.next_out = filtered.data();
-    zs.avail_out = static_cast<uInt>(filtered.size());
+    zs.next_out = filtered.get();
+    zs.avail_out = static_cast<uInt>(filteredBytes + 1);
     const int result = inflate(&zs, Z_FINISH);
     const size_t produced = zs.total_out;
     const bool consumedAll = zs.avail_in == 0;
     inflateEnd(&zs);
     if (result != Z_STREAM_END) {
-        if (result == Z_BUF_ERROR && produced >= filteredSize) {
+        if (result == Z_BUF_ERROR && produced >= filteredBytes) {
             throw std::runtime_error("PNG image data is larger than IHDR declares");
         }
         throw std::runtime_error("corrupt PNG image data");
     }
-    if (produced != filteredSize) {
+    if (produced != filteredBytes) {
         throw std::runtime_error("PNG image data size does not match IHDR");
     }
     if (!consumedAll) {
         throw std::runtime_error("trailing data after PNG image data");
     }
-    filtered.resize(filteredSize);
 
     const uint8_t bytesPerPixel = static_cast<uint8_t>(
         std::max<size_t>(1, (static_cast<size_t>(image.channels) * image.bitDepth + 7U) / 8U));
@@ -975,7 +1001,7 @@ read_png(const fs::path& path, const ReadOptions& options)
                 continue;
             }
             std::vector<uint8_t> passRaw(pass.rowBytes * pass.height);
-            unfilter(filtered.data() + offset, pass.rowBytes, pass.height,
+            unfilter(filtered.get() + offset, pass.rowBytes, pass.height,
                      bytesPerPixel, passRaw.data());
             scatter_pass(passRaw, pass, image.bitDepth, pixelBytes,
                          image.rowBytes, image.raw);
@@ -985,7 +1011,7 @@ read_png(const fs::path& path, const ReadOptions& options)
         image.interlace = 0;
     } else {
         image.raw.resize(image.rowBytes * static_cast<size_t>(image.height));
-        unfilter(filtered.data(), image.rowBytes, image.height,
+        unfilter(filtered.get(), image.rowBytes, image.height,
                  bytesPerPixel, image.raw.data());
     }
     return image;

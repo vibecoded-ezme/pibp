@@ -38,6 +38,7 @@ struct CliOptions
     bool help{ false };
     bool version{ false };
     bool cutoffSet{ false };
+    bool keepSafe{ false };
 };
 
 void
@@ -69,14 +70,18 @@ usage()
         "  -o FILE        Output path (alternative to positional OUTPUT)\n"
         "  -f             Overwrite an existing output file\n"
         "  -v             Print chunk, decode, and size information\n"
+        "      --keep-safe Preserve standard unsafe-to-copy color chunks\n"
+        "                 (cHRM, gAMA, iCCP, sBIT, sRGB, cICP)\n"
         "  -h, --help     Show this help\n"
         "  -V, --version  Show the version\n"
         "\n"
         "INPUT may be a PNG or APNG.  Adam7 interlaced images are de-interlaced;\n"
         "interlaced APNG is not supported.  The pixel data is re-filtered and\n"
-        "recompressed; ancillary chunks and APNG frames are preserved.  Images\n"
-        "with more than one chunk carry a private piBP chunk describing the\n"
-        "chunk layout.  Input that already carries piBP is decoded chunk by\n"
+        "recompressed; safe-to-copy ancillary chunks and APNG frames are\n"
+        "preserved.  Unsafe-to-copy chunks that pibp does not understand are\n"
+        "dropped unless --keep-safe preserves the standard color chunks above.\n"
+        "Images with more than one chunk carry a private piBP chunk describing\n"
+        "the chunk layout.  Input that already carries piBP is decoded chunk by\n"
         "chunk using the same worker count as the encoder.\n",
         stdout);
 }
@@ -342,6 +347,10 @@ parse_options(int argc, char** argv, CliOptions& options)
             options.encode.verbose = true;
             continue;
         }
+        if (!endOfOptions && arg == "--keep-safe") {
+            options.keepSafe = true;
+            continue;
+        }
         if (!endOfOptions && !arg.empty() && arg[0] == '-') {
             std::fprintf(stderr, "pibp: unknown option '%s'\n", arg.c_str());
             return false;
@@ -430,9 +439,9 @@ main(int argc, char** argv)
                 throw std::runtime_error("input and output are the same file");
             }
         }
-        const pibp::Image image = pibp::read_png(
-            options.input,
-            pibp::ReadOptions{ options.encode.threads, options.encode.verbose });
+        const pibp::ReadOptions readOptions{
+            options.encode.threads, options.encode.verbose, options.keepSafe };
+        const pibp::Image image = pibp::read_png(options.input, readOptions);
         pibp::write_png(options.output, image, options.encode);
     } catch (const std::exception& exception) {
         std::fprintf(stderr, "pibp: %s\n", exception.what());

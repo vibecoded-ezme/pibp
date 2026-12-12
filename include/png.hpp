@@ -42,6 +42,9 @@ struct ReadOptions
 {
     size_t threads{ 0 };
     bool verbose{ false };
+    // Preserve the standard unsafe-to-copy color chunks whose meaning does
+    // not depend on the compressed byte stream.
+    bool keepSafe{ false };
 };
 
 // Row-filter strategies, numbered like oxipng's -f/--filters option so the

@@ -173,35 +173,50 @@ ilog2i(uint32_t value)
     if (value == 0) {
         return 0;
     }
+#if defined(__GNUC__) || defined(__clang__)
+    const uint32_t log = 31U - static_cast<uint32_t>(__builtin_clz(value));
+#else
     uint32_t log = 0;
     for (uint32_t remaining = value; remaining > 1; remaining >>= 1) {
         ++log;
     }
+#endif
     return value * log + ((value - (1U << log)) << 1);
 }
 
 struct FilterScratch
 {
-    explicit FilterScratch(size_t lineSize_)
-        : lineSize(lineSize_),
-          line(lineSize_),
-          seen(1U << 16, 0),
-          counts(1U << 16, 0)
+    // Allocate once per worker and reuse across row groups.  The generation
+    // tags make the large tables valid without clearing them between rows.
+    void prepare(size_t lineSize_)
     {
+        lineSize = lineSize_;
+        if (line.size() != lineSize_) {
+            line.resize(lineSize_);
+        }
     }
 
-    size_t lineSize;
+    size_t lineSize{ 0 };
     std::vector<uint8_t> line;
     std::vector<uint32_t> seen;
     std::vector<uint32_t> counts;
     std::vector<uint16_t> touched;
     std::vector<int32_t> lz_table;
     std::vector<uint64_t> lz_head;
+    std::vector<uint32_t> packed;
+    std::vector<uint16_t> seen16;
     uint32_t lz_generation{ 0 };
     uint32_t generation{ 0 };
+    uint16_t packed_generation{ 0 };
+    uint16_t seen16_generation{ 0 };
 
     uint32_t next_generation()
     {
+        if (seen.size() != (1U << 16)) {
+            seen.assign(1U << 16, 0);
+            counts.assign(1U << 16, 0);
+            generation = 0;
+        }
         if (++generation == 0) {
             std::fill(seen.begin(), seen.end(), 0);
             generation = 1;
@@ -222,9 +237,135 @@ histogram_score(const std::array<uint32_t, 256>& histogram)
     return score;
 }
 
+// Bigram counts use a packed (generation, count) word while a row fits in
+// 16 bits of count.  This halves the working set and avoids the second table
+// lookup; longer rows fall back to separate tables.
+constexpr size_t BIGRAM_PACKED_LIMIT = 65536;
+
+template <bool Packed>
+uint32_t
+begin_bigram_counts(FilterScratch& scratch)
+{
+    if constexpr (Packed) {
+        if (scratch.packed.size() != (1U << 16)) {
+            scratch.packed.assign(1U << 16, 0);
+        }
+        if (++scratch.packed_generation == 0) {
+            std::fill(scratch.packed.begin(), scratch.packed.end(), 0);
+            scratch.packed_generation = 1;
+        }
+        return scratch.packed_generation;
+    } else {
+        return scratch.next_generation();
+    }
+}
+
+template <bool Packed, bool ByteHistogram>
+void
+collect_bigram_counts(const uint8_t* data,
+                      size_t size,
+                      FilterScratch& scratch,
+                      uint32_t generation,
+                      std::array<uint32_t, 256>* byteCounts)
+{
+    scratch.touched.clear();
+    size_t i = 1;
+    if constexpr (Packed && !ByteHistogram) {
+        // Two independent read-modify-writes per iteration give the core more
+        // memory-level parallelism; the pair table is the bottleneck.  The
+        // conditional-entropy variant already hides that latency behind the
+        // byte histogram, and unrolling it only adds register pressure.
+        for (; i + 1 < size; i += 2) {
+            const uint16_t first = static_cast<uint16_t>(
+                (static_cast<unsigned>(data[i - 1]) << 8U) | data[i]);
+            const uint16_t second = static_cast<uint16_t>(
+                (static_cast<unsigned>(data[i]) << 8U) | data[i + 1]);
+            uint32_t firstEntry = scratch.packed[first];
+            const uint32_t secondEntry = scratch.packed[second];
+            if ((firstEntry >> 16U) != generation) {
+                firstEntry = (generation << 16U) | 1U;
+                scratch.touched.push_back(first);
+            } else {
+                ++firstEntry;
+            }
+            uint32_t secondValue;
+            if (second == first) {
+                secondValue = firstEntry + 1U;
+            } else if ((secondEntry >> 16U) != generation) {
+                secondValue = (generation << 16U) | 1U;
+                scratch.touched.push_back(second);
+            } else {
+                secondValue = secondEntry + 1U;
+            }
+            scratch.packed[first] = firstEntry;
+            scratch.packed[second] = secondValue;
+        }
+    }
+    for (; i < size; ++i) {
+        if constexpr (ByteHistogram) {
+            ++(*byteCounts)[data[i - 1]];
+        }
+        const uint16_t pair = static_cast<uint16_t>(
+            (static_cast<unsigned>(data[i - 1]) << 8U) | data[i]);
+        if constexpr (Packed) {
+            const uint32_t entry = scratch.packed[pair];
+            if ((entry >> 16U) != generation) {
+                scratch.packed[pair] = (generation << 16U) | 1U;
+                scratch.touched.push_back(pair);
+            } else {
+                scratch.packed[pair] = entry + 1U;
+            }
+        } else {
+            if (scratch.seen[pair] != generation) {
+                scratch.seen[pair] = generation;
+                scratch.counts[pair] = 0;
+                scratch.touched.push_back(pair);
+            }
+            ++scratch.counts[pair];
+        }
+    }
+}
+
+template <bool Packed>
+uint64_t
+bigram_entropy(const FilterScratch& scratch)
+{
+    uint64_t score = 0;
+    for (uint16_t pair : scratch.touched) {
+        uint32_t count;
+        if constexpr (Packed) {
+            count = scratch.packed[pair] & 0xFFFFU;
+        } else {
+            count = scratch.counts[pair];
+        }
+        score += ilog2i(count);
+    }
+    return score;
+}
+
 uint64_t
 score_bigrams(const uint8_t* data, size_t size, FilterScratch& scratch)
 {
+    if (size <= BIGRAM_PACKED_LIMIT) {
+        if (scratch.seen16.size() != (1U << 16)) {
+            scratch.seen16.assign(1U << 16, 0);
+        }
+        if (++scratch.seen16_generation == 0) {
+            std::fill(scratch.seen16.begin(), scratch.seen16.end(), 0);
+            scratch.seen16_generation = 1;
+        }
+        const uint16_t generation = scratch.seen16_generation;
+        uint64_t count = 0;
+        for (size_t i = 1; i < size; ++i) {
+            const uint16_t pair = static_cast<uint16_t>(
+                (static_cast<unsigned>(data[i - 1]) << 8U) | data[i]);
+            if (scratch.seen16[pair] != generation) {
+                scratch.seen16[pair] = generation;
+                ++count;
+            }
+        }
+        return count;
+    }
     const uint32_t generation = scratch.next_generation();
     uint64_t count = 0;
     for (size_t i = 1; i < size; ++i) {
@@ -241,23 +382,16 @@ score_bigrams(const uint8_t* data, size_t size, FilterScratch& scratch)
 uint64_t
 score_bigent(const uint8_t* data, size_t size, FilterScratch& scratch)
 {
-    const uint32_t generation = scratch.next_generation();
-    scratch.touched.clear();
-    for (size_t i = 1; i < size; ++i) {
-        const uint16_t pair = static_cast<uint16_t>(
-            (static_cast<unsigned>(data[i - 1]) << 8U) | data[i]);
-        if (scratch.seen[pair] != generation) {
-            scratch.seen[pair] = generation;
-            scratch.counts[pair] = 0;
-            scratch.touched.push_back(pair);
-        }
-        ++scratch.counts[pair];
+    if (size <= BIGRAM_PACKED_LIMIT) {
+        const uint32_t generation = begin_bigram_counts<true>(scratch);
+        collect_bigram_counts<true, false>(data, size, scratch, generation,
+                                           nullptr);
+        return bigram_entropy<true>(scratch);
     }
-    uint64_t score = 0;
-    for (uint16_t pair : scratch.touched) {
-        score += ilog2i(scratch.counts[pair]);
-    }
-    return score;
+    const uint32_t generation = begin_bigram_counts<false>(scratch);
+    collect_bigram_counts<false, false>(data, size, scratch, generation,
+                                        nullptr);
+    return bigram_entropy<false>(scratch);
 }
 
 void
@@ -381,25 +515,6 @@ choose_bigram_filter(const uint8_t* row,
     return best;
 }
 
-void
-fill_bigram_counts(const uint8_t* data,
-                   size_t size,
-                   FilterScratch& scratch)
-{
-    const uint32_t generation = scratch.next_generation();
-    scratch.touched.clear();
-    for (size_t i = 1; i < size; ++i) {
-        const uint16_t pair = static_cast<uint16_t>(
-            (static_cast<unsigned>(data[i - 1]) << 8U) | data[i]);
-        if (scratch.seen[pair] != generation) {
-            scratch.seen[pair] = generation;
-            scratch.counts[pair] = 0;
-            scratch.touched.push_back(pair);
-        }
-        ++scratch.counts[pair];
-    }
-}
-
 uint8_t
 choose_run_length_filter(const uint8_t* row,
                          const uint8_t* previous,
@@ -439,19 +554,126 @@ choose_conditional_entropy_filter(const uint8_t* row,
         apply_filter(scratch.line.data(), filter, row, previous, rowBytes, bpp);
         const uint8_t* data = scratch.line.data() + 1;
         std::array<uint32_t, 256> byteCounts{};
-        for (size_t i = 0; i + 1 < rowBytes; ++i) {
-            ++byteCounts[data[i]];
-        }
-        fill_bigram_counts(data, rowBytes, scratch);
         uint64_t pairScore = 0;
-        for (uint16_t pair : scratch.touched) {
-            pairScore += ilog2i(scratch.counts[pair]);
+        if (rowBytes <= BIGRAM_PACKED_LIMIT) {
+            const uint32_t generation = begin_bigram_counts<true>(scratch);
+            collect_bigram_counts<true, true>(data, rowBytes, scratch,
+                                              generation, &byteCounts);
+            pairScore = bigram_entropy<true>(scratch);
+        } else {
+            const uint32_t generation = begin_bigram_counts<false>(scratch);
+            collect_bigram_counts<false, true>(data, rowBytes, scratch,
+                                               generation, &byteCounts);
+            pairScore = bigram_entropy<false>(scratch);
         }
         const int64_t score = static_cast<int64_t>(pairScore)
             - static_cast<int64_t>(histogram_score(byteCounts));
         if (filter == 0 || score > bestScore) {
             best = filter;
             bestScore = score;
+        }
+    }
+    return best;
+}
+
+struct BigramFilter
+{
+    uint8_t bigrams{ 0 };
+    uint8_t bigent{ 0 };
+    uint8_t conditional{ 0 };
+};
+
+// bigrams, bigent and conditionalentropy all score the same row, so one
+// pair-count pass decides all three.  The first two include the filter tag
+// byte, which contributes exactly one extra (tag, first data byte) bigram;
+// conditionalentropy excludes it.  Counting the data bytes once and adding
+// that bigram back reproduces every original score exactly.
+BigramFilter
+choose_bigram_family_filter(const uint8_t* row,
+                            const uint8_t* previous,
+                            size_t rowBytes,
+                            size_t bpp,
+                            uint8_t maxFilter,
+                            FilterScratch& scratch,
+                            bool needConditional)
+{
+    BigramFilter best;
+    uint64_t bestBigrams = 0;
+    uint64_t bestBigent = 0;
+    int64_t bestConditional = 0;
+    const bool packed = rowBytes <= BIGRAM_PACKED_LIMIT;
+
+    for (uint8_t filter = 0; filter <= maxFilter; ++filter) {
+        apply_filter(scratch.line.data(), filter, row, previous, rowBytes, bpp);
+        const uint8_t* data = scratch.line.data() + 1;
+        std::array<uint32_t, 256> byteCounts{};
+        uint32_t generation;
+        uint64_t pairScore;
+        if (packed) {
+            generation = begin_bigram_counts<true>(scratch);
+            if (needConditional) {
+                collect_bigram_counts<true, true>(data, rowBytes, scratch,
+                                                  generation, &byteCounts);
+            } else {
+                collect_bigram_counts<true, false>(data, rowBytes, scratch,
+                                                   generation, nullptr);
+            }
+            pairScore = bigram_entropy<true>(scratch);
+        } else {
+            generation = begin_bigram_counts<false>(scratch);
+            if (needConditional) {
+                collect_bigram_counts<false, true>(data, rowBytes, scratch,
+                                                   generation, &byteCounts);
+            } else {
+                collect_bigram_counts<false, false>(data, rowBytes, scratch,
+                                                    generation, nullptr);
+            }
+            pairScore = bigram_entropy<false>(scratch);
+        }
+
+        uint64_t bigramsScore = scratch.touched.size();
+        uint64_t bigentScore = pairScore;
+        if (rowBytes != 0) {
+            const uint16_t extra = static_cast<uint16_t>(
+                (static_cast<unsigned>(filter) << 8U) | data[0]);
+            uint32_t count = 0;
+            if (packed) {
+                const uint32_t entry = scratch.packed[extra];
+                if ((entry >> 16U) == generation) {
+                    count = entry & 0xFFFFU;
+                }
+            } else if (scratch.seen[extra] == generation) {
+                count = scratch.counts[extra];
+            }
+            if (count == 0) {
+                ++bigramsScore;
+            } else {
+                bigentScore += ilog2i(count + 1U) - ilog2i(count);
+            }
+        }
+        const int64_t conditionalScore = static_cast<int64_t>(pairScore)
+            - static_cast<int64_t>(histogram_score(byteCounts));
+
+        if (filter == 0) {
+            best.bigrams = filter;
+            best.bigent = filter;
+            best.conditional = filter;
+            bestBigrams = bigramsScore;
+            bestBigent = bigentScore;
+            bestConditional = conditionalScore;
+        } else {
+            if (bigramsScore < bestBigrams) {
+                best.bigrams = filter;
+                bestBigrams = bigramsScore;
+            }
+            if (bigentScore > bestBigent) {
+                best.bigent = filter;
+                bestBigent = bigentScore;
+            }
+            if (conditionalScore > bestConditional) {
+                best.conditional = filter;
+                bestConditional = conditionalScore;
+            }
         }
     }
     return best;
@@ -603,9 +825,15 @@ lz_distance_code(size_t distance)
 // greedy selection, then the cost of the literal/length and distance symbol
 // distributions plus the length/distance extra bits.
 uint64_t
-lz77_entropy_score(const uint8_t* data, size_t size, FilterScratch& scratch)
+lz77_entropy_score(const uint8_t* data,
+                   size_t size,
+                   FilterScratch& scratch,
+                   uint64_t* coveredOut = nullptr)
 {
     if (size < 3) {
+        if (coveredOut != nullptr) {
+            *coveredOut = 0;
+        }
         return 0;
     }
     constexpr size_t WINDOW = 32768;
@@ -647,6 +875,7 @@ lz77_entropy_score(const uint8_t* data, size_t size, FilterScratch& scratch)
     std::array<uint32_t, 286> litlenFreq{};
     std::array<uint32_t, 30> distanceFreq{};
     uint64_t extraBits = 0;
+    uint64_t covered = 0;
     size_t position = 0;
     while (position + 2 < size) {
         const size_t slot = hash_at(position);
@@ -669,6 +898,7 @@ lz77_entropy_score(const uint8_t* data, size_t size, FilterScratch& scratch)
             }
         }
         if (length >= 3) {
+            covered += length;
             const size_t lengthIndex = lz_length_code(length);
             const size_t distanceIndex = lz_distance_code(distance);
             ++litlenFreq[257 + lengthIndex];
@@ -691,6 +921,9 @@ lz77_entropy_score(const uint8_t* data, size_t size, FilterScratch& scratch)
         ++position;
     }
     ++litlenFreq[256];
+    if (coveredOut != nullptr) {
+        *coveredOut = covered;
+    }
 
     uint64_t litlenCount = 0;
     uint64_t litlenScore = 0;
@@ -726,6 +959,49 @@ choose_lz77_entropy_filter(const uint8_t* row,
         [](const uint8_t* data, size_t size, FilterScratch& state) {
             return lz77_entropy_score(data, size, state);
         });
+}
+
+struct DualFilter
+{
+    uint8_t coverage{ 0 };
+    uint8_t entropy{ 0 };
+};
+
+// The coverage and entropy heuristics share the same greedy parse.  When both
+// are requested, one parse produces both row decisions.
+DualFilter
+choose_lz77_pair_filter(const uint8_t* row,
+                        const uint8_t* previous,
+                        size_t rowBytes,
+                        size_t bpp,
+                        uint8_t maxFilter,
+                        FilterScratch& scratch)
+{
+    DualFilter best;
+    uint64_t bestCoverage = 0;
+    uint64_t bestEntropy = 0;
+    for (uint8_t filter = 0; filter <= maxFilter; ++filter) {
+        apply_filter(scratch.line.data(), filter, row, previous, rowBytes, bpp);
+        uint64_t covered = 0;
+        const uint64_t entropy = lz77_entropy_score(
+            scratch.line.data() + 1, rowBytes, scratch, &covered);
+        if (filter == 0) {
+            best.coverage = filter;
+            best.entropy = filter;
+            bestCoverage = covered;
+            bestEntropy = entropy;
+        } else {
+            if (covered > bestCoverage) {
+                best.coverage = filter;
+                bestCoverage = covered;
+            }
+            if (entropy < bestEntropy) {
+                best.entropy = filter;
+                bestEntropy = entropy;
+            }
+        }
+    }
+    return best;
 }
 
 uint8_t
@@ -1154,11 +1430,33 @@ filter_group_brute(const Image& image,
     filtered = std::move(chosen);
 }
 
+bool
+filter_needs_scratch(int mode)
+{
+    return mode == FILTER_BIGRAMS || mode == FILTER_BIGENT
+        || mode == FILTER_RUN_LENGTH || mode == FILTER_CONDITIONAL_ENTROPY
+        || mode == FILTER_LZ77 || mode == FILTER_LZ77_ENTROPY;
+}
+
+// Row decisions can be reused between heuristics that share a parse.  chosen
+// skips scoring; counterpart (LZ77) or the bigram outputs receive the other
+// heuristics' decisions while this candidate is encoded.
+struct FilterPlan
+{
+    const uint8_t* chosen{ nullptr };
+    uint8_t* counterpart{ nullptr };
+    uint8_t* bigramsOut{ nullptr };
+    uint8_t* bigentOut{ nullptr };
+    uint8_t* conditionalOut{ nullptr };
+};
+
 void
 filter_group(const Image& image,
              const RowGroup& group,
              int filterMode,
-             std::vector<uint8_t>& filtered)
+             std::vector<uint8_t>& filtered,
+             FilterScratch* reusable,
+             const FilterPlan& plan)
 {
     filtered.resize(group.filteredSize);
     const size_t bpp = bytes_per_pixel(image);
@@ -1174,26 +1472,76 @@ filter_group(const Image& image,
     }
 
     auto filter_rows = [&](FilterScratch* scratch) {
+        const bool produceBigramFamily = plan.bigramsOut != nullptr
+            || plan.bigentOut != nullptr || plan.conditionalOut != nullptr;
         for (uint32_t r = 0; r < group.rows; ++r) {
             const uint32_t y = group.startRow + r;
             const uint8_t* row = image.raw.data()
                 + static_cast<size_t>(y) * image.rowBytes;
             const uint8_t* previous = r == 0 ? nullptr : row - image.rowBytes;
-            const uint8_t filter = choose_filter(
-                row, previous, image.rowBytes, bpp, filterMode, r == 0,
-                scratch);
+            const uint8_t maxFilter = r == 0 ? 1 : 4;
+            uint8_t filter;
+            if (plan.chosen != nullptr) {
+                filter = plan.chosen[y];
+            } else if (plan.counterpart != nullptr) {
+                if (scratch == nullptr) {
+                    throw std::runtime_error("missing PNG filter scratch buffer");
+                }
+                const DualFilter both = choose_lz77_pair_filter(
+                    row, previous, image.rowBytes, bpp, maxFilter, *scratch);
+                if (filterMode == FILTER_LZ77) {
+                    filter = both.coverage;
+                    plan.counterpart[y] = both.entropy;
+                } else if (filterMode == FILTER_LZ77_ENTROPY) {
+                    filter = both.entropy;
+                    plan.counterpart[y] = both.coverage;
+                } else {
+                    throw std::runtime_error(
+                        "dual filter plan requires an LZ77 heuristic");
+                }
+            } else if (produceBigramFamily) {
+                if (scratch == nullptr) {
+                    throw std::runtime_error("missing PNG filter scratch buffer");
+                }
+                const BigramFilter both = choose_bigram_family_filter(
+                    row, previous, image.rowBytes, bpp, maxFilter, *scratch,
+                    plan.conditionalOut != nullptr);
+                if (plan.bigramsOut != nullptr) {
+                    plan.bigramsOut[y] = both.bigrams;
+                }
+                if (plan.bigentOut != nullptr) {
+                    plan.bigentOut[y] = both.bigent;
+                }
+                if (plan.conditionalOut != nullptr) {
+                    plan.conditionalOut[y] = both.conditional;
+                }
+                if (filterMode == FILTER_BIGRAMS) {
+                    filter = both.bigrams;
+                } else if (filterMode == FILTER_BIGENT) {
+                    filter = both.bigent;
+                } else if (filterMode == FILTER_CONDITIONAL_ENTROPY) {
+                    filter = both.conditional;
+                } else {
+                    throw std::runtime_error(
+                        "bigram filter plan requires a bigram heuristic");
+                }
+            } else {
+                filter = choose_filter(
+                    row, previous, image.rowBytes, bpp, filterMode, r == 0,
+                    scratch);
+            }
             apply_filter(filtered.data() + static_cast<size_t>(r) * stride,
                          filter, row, previous, image.rowBytes, bpp);
         }
     };
 
-    if (filterMode == FILTER_BIGRAMS || filterMode == FILTER_BIGENT
-        || filterMode == FILTER_RUN_LENGTH
-        || filterMode == FILTER_CONDITIONAL_ENTROPY
-        || filterMode == FILTER_LZ77
-        || filterMode == FILTER_LZ77_ENTROPY) {
-        FilterScratch scratch(stride);
-        filter_rows(&scratch);
+    const bool needsScratch = plan.chosen == nullptr
+        && (plan.counterpart != nullptr || filter_needs_scratch(filterMode));
+    if (needsScratch) {
+        FilterScratch local;
+        FilterScratch* scratch = reusable != nullptr ? reusable : &local;
+        scratch->prepare(stride);
+        filter_rows(scratch);
     } else {
         filter_rows(nullptr);
     }
@@ -1205,10 +1553,12 @@ compress_group(const Image& image,
                int filterMode,
                bool last,
                z_stream& zs,
+               FilterScratch* scratch,
+               const FilterPlan& plan,
+               std::vector<uint8_t>& filtered,
                CompressedGroup& result)
 {
-    std::vector<uint8_t> filtered;
-    filter_group(image, group, filterMode, filtered);
+    filter_group(image, group, filterMode, filtered, scratch, plan);
     uLong adler = adler32(0L, Z_NULL, 0);
     adler = adler32(adler, filtered.data(), static_cast<uInt>(filtered.size()));
     result.adler = static_cast<uint32_t>(adler);
@@ -1224,6 +1574,7 @@ compress_batch(const Image& image,
                size_t totalGroups,
                int level,
                int filterMode,
+               const FilterPlan& plan,
                size_t threads)
 {
     std::vector<CompressedGroup> results(count);
@@ -1233,6 +1584,8 @@ compress_batch(const Image& image,
     std::exception_ptr error;
 
     auto worker = [&](size_t index) {
+        FilterScratch scratch;
+        std::vector<uint8_t> filtered;
         z_stream zs{};
         if (deflateInit2(&zs, level, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
             std::lock_guard<std::mutex> lock(errorMutex);
@@ -1245,7 +1598,8 @@ compress_batch(const Image& image,
         for (size_t i = index; i < count && !failed; i += workers) {
             try {
                 compress_group(image, groups[begin + i], filterMode,
-                               begin + i + 1 == totalGroups, zs, results[i]);
+                               begin + i + 1 == totalGroups, zs, &scratch,
+                               plan, filtered, results[i]);
             } catch (...) {
                 std::lock_guard<std::mutex> lock(errorMutex);
                 if (!error) {
@@ -1400,23 +1754,16 @@ validate_image(const Image& image)
 EncodeStats
 encode_candidate(const fs::path& path,
                  const Image& image,
-                 const EncodeOptions& options,
                  int filterMode,
+                 const FilterPlan& plan,
+                 const std::vector<RowGroup>& groups,
+                 size_t chunkSize,
+                 size_t poolThreads,
+                 int level,
                  fs::path& temp)
 {
-    validate_image(image);
-
-    const size_t chunkSize = std::min(MAX_CHUNK,
-        std::max<size_t>(4096, options.chunkSize == 0 ? MAX_CHUNK : options.chunkSize));
-    const size_t cutoff = std::min(MAX_CHUNK, options.cutoff);
-    const std::vector<RowGroup> groups = make_groups(image, chunkSize, cutoff);
     const size_t totalGroups = groups.size();
-    if (totalGroups > MAX_PIBP_ENTRIES) {
-        throw std::runtime_error("PNG row group count exceeds the piBP limit");
-    }
-    const size_t poolThreads = thread_count(options.threads);
     const size_t threads = totalGroups == 1 ? 1 : poolThreads;
-    const int level = std::max(0, std::min(9, options.level));
 
     FILE* out = create_temp_file(path, temp);
 
@@ -1464,13 +1811,16 @@ encode_candidate(const fs::path& path,
         if (totalGroups == 1) {
             // Small images skip the thread pool entirely.
             CompressedGroup result;
+            FilterScratch scratch;
+            std::vector<uint8_t> filtered;
             z_stream zs{};
             if (deflateInit2(&zs, level, Z_DEFLATED, -15, 8,
                              Z_DEFAULT_STRATEGY) != Z_OK) {
                 throw std::runtime_error("deflateInit2 failed");
             }
             try {
-                compress_group(image, groups[0], filterMode, true, zs, result);
+                compress_group(image, groups[0], filterMode, true, zs, &scratch,
+                               plan, filtered, result);
             } catch (...) {
                 deflateEnd(&zs);
                 throw;
@@ -1483,7 +1833,7 @@ encode_candidate(const fs::path& path,
                 const size_t count = std::min(batchSize, totalGroups - begin);
                 const std::vector<CompressedGroup> compressed = compress_batch(
                     image, groups, begin, count, totalGroups, level,
-                    filterMode, threads);
+                    filterMode, plan, threads);
                 for (size_t i = 0; i < count; ++i) {
                     emit(begin + i, compressed[i]);
                 }
@@ -1550,9 +1900,12 @@ write_png(const fs::path& path, const Image& image, const EncodeOptions& options
     const size_t cutoff = std::min(MAX_CHUNK, options.cutoff);
     const size_t poolThreads = thread_count(options.threads);
     const int level = std::max(0, std::min(9, options.level));
+    const std::vector<RowGroup> groups = make_groups(image, chunkSize, cutoff);
+    if (groups.size() > MAX_PIBP_ENTRIES) {
+        throw std::runtime_error("PNG row group count exceeds the piBP limit");
+    }
     if (std::find(requested.begin(), requested.end(), FILTER_AUTO)
         != requested.end()) {
-        const std::vector<RowGroup> groups = make_groups(image, chunkSize, cutoff);
         const int selected = select_filter(image, groups, level, poolThreads);
         for (int& mode : requested) {
             if (mode == FILTER_AUTO) {
@@ -1570,6 +1923,64 @@ write_png(const fs::path& path, const Image& image, const EncodeOptions& options
         }
     }
 
+    // lz77 and lz77entropy share one greedy parse.  The first of the two is
+    // encoded normally while also recording the other heuristic's row
+    // decisions; the second then only applies filters.
+    std::vector<uint8_t> sharedDecisions;
+    size_t decisionProducer = modes.size();
+    size_t decisionConsumer = modes.size();
+    const auto lz77It = std::find(modes.begin(), modes.end(), FILTER_LZ77);
+    const auto lz77EntropyIt = std::find(modes.begin(), modes.end(),
+                                         FILTER_LZ77_ENTROPY);
+    if (lz77It != modes.end() && lz77EntropyIt != modes.end()) {
+        sharedDecisions.assign(image.height, 0);
+        const size_t lz77Index =
+            static_cast<size_t>(lz77It - modes.begin());
+        const size_t lz77EntropyIndex =
+            static_cast<size_t>(lz77EntropyIt - modes.begin());
+        decisionProducer = std::min(lz77Index, lz77EntropyIndex);
+        decisionConsumer = std::max(lz77Index, lz77EntropyIndex);
+    }
+
+    // bigrams, bigent and conditionalentropy share one pair-count pass.  The
+    // earliest of them records every requested decision; the others only
+    // apply filters.
+    std::vector<uint8_t> bigramDecisions;
+    std::vector<uint8_t> bigentDecisions;
+    std::vector<uint8_t> conditionalDecisions;
+    size_t bigramProducer = modes.size();
+    bool wantBigrams = false;
+    bool wantBigent = false;
+    bool wantConditional = false;
+    for (size_t i = 0; i < modes.size(); ++i) {
+        if (modes[i] == FILTER_BIGRAMS) {
+            wantBigrams = true;
+            bigramProducer = std::min(bigramProducer, i);
+        } else if (modes[i] == FILTER_BIGENT) {
+            wantBigent = true;
+            bigramProducer = std::min(bigramProducer, i);
+        } else if (modes[i] == FILTER_CONDITIONAL_ENTROPY) {
+            wantConditional = true;
+            bigramProducer = std::min(bigramProducer, i);
+        }
+    }
+    const size_t bigramFamily = static_cast<size_t>(wantBigrams)
+        + static_cast<size_t>(wantBigent)
+        + static_cast<size_t>(wantConditional);
+    if (bigramFamily >= 2) {
+        if (wantBigrams) {
+            bigramDecisions.assign(image.height, 0);
+        }
+        if (wantBigent) {
+            bigentDecisions.assign(image.height, 0);
+        }
+        if (wantConditional) {
+            conditionalDecisions.assign(image.height, 0);
+        }
+    } else {
+        bigramProducer = modes.size();
+    }
+
     std::vector<fs::path> temps;
     std::vector<EncodeStats> results;
     temps.reserve(modes.size());
@@ -1578,8 +1989,34 @@ write_png(const fs::path& path, const Image& image, const EncodeOptions& options
     try {
         for (size_t i = 0; i < modes.size(); ++i) {
             fs::path temp;
-            results.push_back(encode_candidate(path, image, options, modes[i],
-                                               temp));
+            FilterPlan plan;
+            if (i == decisionProducer) {
+                plan.counterpart = sharedDecisions.data();
+            } else if (i == decisionConsumer) {
+                plan.chosen = sharedDecisions.data();
+            }
+            if (bigramFamily >= 2) {
+                if (i == bigramProducer) {
+                    if (wantBigrams) {
+                        plan.bigramsOut = bigramDecisions.data();
+                    }
+                    if (wantBigent) {
+                        plan.bigentOut = bigentDecisions.data();
+                    }
+                    if (wantConditional) {
+                        plan.conditionalOut = conditionalDecisions.data();
+                    }
+                } else if (modes[i] == FILTER_BIGRAMS) {
+                    plan.chosen = bigramDecisions.data();
+                } else if (modes[i] == FILTER_BIGENT) {
+                    plan.chosen = bigentDecisions.data();
+                } else if (modes[i] == FILTER_CONDITIONAL_ENTROPY) {
+                    plan.chosen = conditionalDecisions.data();
+                }
+            }
+            results.push_back(encode_candidate(path, image, modes[i], plan,
+                                               groups, chunkSize, poolThreads,
+                                               level, temp));
             temps.push_back(std::move(temp));
             if (results[i].outputBytes < results[best].outputBytes) {
                 best = i;

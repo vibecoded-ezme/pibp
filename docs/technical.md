@@ -3,10 +3,18 @@
 ## PNG and APNG handling
 
 `pibp` reads the default image from `IDAT`, validates the chunk structure,
-inflates and unfilters it, then writes a new `IDAT` sequence.  Ancillary chunks
-keep their original before/after-IDAT positions.  APNG animation chunks
-(`acTL`, `fcTL`, `fdAT`) are preserved byte-for-byte; only the default image is
-re-encoded, so animation frames retain their original compressed data.
+inflates and unfilters it, then writes a new `IDAT` sequence.  Ancillary chunk
+preservation follows the PNG safe-to-copy bit (the case of the fourth type
+letter): safe-to-copy chunks keep their original before/after-IDAT positions.
+Unsafe-to-copy chunks are dropped, because they may depend on the original
+encoding; the exceptions are `tRNS` and the APNG animation chunks (`acTL`,
+`fcTL`, `fdAT`), whose semantics pibp interprets.  `--keep-safe` additionally
+retains the standard color chunks `cHRM`, `gAMA`, `iCCP`, `sBIT`, `sRGB`, and
+`cICP`: they describe the decoded samples, which pibp preserves exactly, so
+they remain valid after re-encoding.  Private unsafe chunks and `dSIG` are
+still dropped.  APNG chunks are preserved
+byte-for-byte; only the default image is re-encoded, so animation frames retain
+their original compressed data.
 
 Adam7 interlaced input is de-interlaced into a progressive raster and written
 back as a non-interlaced image.  Interlaced APNG is rejected: de-interlacing the

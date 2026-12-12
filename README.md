@@ -68,6 +68,8 @@ Options:
 -o FILE        Output path (alternative to positional OUTPUT)
 -f             Overwrite an existing output file
 -v             Print chunk, decode, and size information
+    --keep-safe Preserve standard unsafe-to-copy color chunks
+               (cHRM, gAMA, iCCP, sBIT, sRGB, cICP)
 -h, --help     Show this help
 -V, --version  Show the version
 ```
@@ -88,9 +90,14 @@ bytes.  Rejected experiments and their measured results are documented in
 ## Compatibility
 
 Output uses only standard PNG filters 0–4 and one standard zlib stream.
-Ancillary chunks keep their original before/after-IDAT positions; APNG frames
-are preserved.  The private `piBP` chunk is ancillary and ignored by other
-decoders; removing it leaves a valid PNG.
+Safe-to-copy ancillary chunks keep their original before/after-IDAT positions.
+Unsafe-to-copy chunks are dropped unless pibp interprets them; the exceptions
+are `tRNS` and the APNG chunks (`acTL`, `fcTL`, `fdAT`).  `--keep-safe` also
+retains the standard color chunks `cHRM`, `gAMA`, `iCCP`, `sBIT`, `sRGB`, and
+`cICP`, whose meaning does not depend on the compressed byte stream.  Other
+unsafe-to-copy chunks, including private chunks and `dSIG`, are still dropped.
+APNG frames are preserved.  The private `piBP` chunk is ancillary and ignored
+by other decoders; removing it leaves a valid PNG.
 
 The input must be a regular file and is not followed through symlinks.  Output
 paths that are symlinks or non-regular files are refused, and `-f` will not
