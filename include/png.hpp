@@ -44,16 +44,41 @@ struct ReadOptions
     bool verbose{ false };
 };
 
+// Row-filter strategies, numbered like oxipng's -f/--filters option so the
+// same numbers can be used with either tool.
+enum FilterMode : int
+{
+    FILTER_NONE = 0,
+    FILTER_SUB = 1,
+    FILTER_UP = 2,
+    FILTER_AVERAGE = 3,
+    FILTER_PAETH = 4,
+    FILTER_MIN_SUM = 5,
+    FILTER_ENTROPY = 6,
+    FILTER_BIGRAMS = 7,
+    FILTER_BIGENT = 8,
+    FILTER_BRUTE = 9,
+    // pibp-only per-row selectors.  They still emit standard PNG filter bytes
+    // 0..4; only the rule that picks the row filter differs.
+    FILTER_RUN_LENGTH = 10,
+    FILTER_CONDITIONAL_ENTROPY = 11,
+    FILTER_LZ77 = 12,
+    FILTER_LZ77_ENTROPY = 13,
+    // pibp-only: sample-based search over the six fast strategies.
+    FILTER_AUTO = 14
+};
+
 struct EncodeOptions
 {
     int level{ 6 };
     size_t threads{ 0 };
     size_t chunkSize{ 128U * 1024U };
     size_t cutoff{ 128U * 1024U };
-    // 0..4 select a fixed filter, 5 selects the adaptive MinSum heuristic,
-    // 6 runs a sample-based strategy search, 7..10 select Entropy, Bigrams,
-    // BigEnt, or Brute.
-    int filter{ 6 };
+    // Strategy used when `filters` is empty.
+    int filter{ FILTER_AUTO };
+    // Candidate strategies.  When more than one is given, each is encoded and
+    // the smallest output wins.  FILTER_AUTO entries are resolved first.
+    std::vector<int> filters;
     bool verbose{ false };
 };
 

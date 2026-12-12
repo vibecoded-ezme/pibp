@@ -569,6 +569,22 @@ def main():
         check("trailing" in trailing_result.stderr,
               "trailing data is rejected")
 
+        # Extra bytes after the zlib stream inside the last IDAT are rejected.
+        stream_chunks = parse_chunks(trailing_data)
+        last_idat = max(i for i, (kind, _) in enumerate(stream_chunks)
+                        if kind == b"IDAT")
+        idat_parts = [PNG_SIG]
+        for i, (kind, payload) in enumerate(stream_chunks):
+            if i == last_idat:
+                payload += b"\x00"
+            idat_parts.append(make_chunk(kind, payload))
+        idat_path = os.path.join(work, "trailing-idat-stream.png")
+        with open(idat_path, "wb") as handle:
+            handle.write(b"".join(idat_parts))
+        idat_result = run(binary, ["-f", idat_path, broken_out], expect=1)
+        check("trailing data" in idat_result.stderr,
+              "trailing zlib bytes are rejected")
+
         type_parts = [PNG_SIG]
         for kind, payload in parse_chunks(trailing_data):
             if kind == b"IEND":
@@ -628,11 +644,103 @@ def main():
 
         # Every filter mode decodes to the same pixels.
         for mode in ("0", "1", "2", "3", "4", "adaptive", "entropy",
-                     "bigrams", "bigent", "brute", "auto"):
+                     "bigrams", "bigent", "brute", "auto", "runlength",
+                     "conditionalentropy", "lz77", "lz77entropy"):
             dst = os.path.join(work, f"filter-{mode}.png")
             run(binary, ["-b", "4", "--filter", mode, "-f", rgb_path, dst])
             decoded = decode_png(open(dst, "rb").read())
             check(decoded["raw"] == rgb_raw, f"filter {mode} round trip")
+
+        # oxipng-compatible numbers select the same strategies as the names.
+        for number, name in (("0", "none"), ("1", "sub"), ("2", "up"),
+                             ("3", "average"), ("4", "paeth"), ("5", "minsum"),
+                             ("6", "entropy"), ("7", "bigrams"),
+                             ("8", "bigent"), ("9", "brute"),
+                             ("10", "runlength"),
+                             ("11", "conditionalentropy"),
+                             ("12", "lz77"), ("13", "lz77entropy")):
+            numeric = os.path.join(work, f"numeric-{number}.png")
+            named = os.path.join(work, f"named-{name}.png")
+            run(binary, ["-b", "16", "-p", "1", "--filter", number, "-f",
+                         rgb_path, numeric])
+            run(binary, ["-b", "16", "-p", "1", "--filter", name, "-f",
+                         rgb_path, named])
+            check(open(numeric, "rb").read() == open(named, "rb").read(),
+                  f"filter {number} matches {name}")
+
+        # Ranges expand like oxipng's --filters.
+        ranged = os.path.join(work, "filter-range.png")
+        run(binary, ["-b", "4", "--filter", "0-4", "-f", rgb_path, ranged])
+        check(os.path.getsize(ranged)
+              == min(os.path.getsize(os.path.join(work, f"filter-{mode}.png"))
+                     for mode in ("0", "1", "2", "3", "4")),
+              "filter ranges encode every strategy")
+
+        # "all" is exactly 0-13.
+        all_path = os.path.join(work, "filter-all.png")
+        range_path = os.path.join(work, "filter-all-range.png")
+        run(binary, ["-b", "4", "--filter", "all", "-f", rgb_path, all_path])
+        run(binary, ["-b", "4", "--filter", "0-13", "-f", rgb_path, range_path])
+        check(open(all_path, "rb").read() == open(range_path, "rb").read(),
+              "all expands to 0-13")
+
+        # Named presets expand to their documented candidate lists.
+        for name, modes in (("fast", ("0", "13")),
+                            ("good", ("0", "8", "9", "13"))):
+            sizes = []
+            for mode in modes:
+                dst = os.path.join(work, f"preset-{name}-{mode}.png")
+                run(binary, ["-b", "4", "--filter", mode, "-f",
+                             rgb_path, dst])
+                sizes.append(os.path.getsize(dst))
+            preset_path = os.path.join(work, f"filter-{name}-set.png")
+            explicit_path = os.path.join(work, f"filter-{name}-explicit.png")
+            result = run(binary, ["-b", "4", "-v", "--filter", name, "-f",
+                                  rgb_path, preset_path])
+            check(f"best of {len(modes)}" in result.stderr,
+                  f"{name} expands to {len(modes)} candidates")
+            run(binary, ["-b", "4", "--filter", ",".join(modes), "-f",
+                         rgb_path, explicit_path])
+            check(open(preset_path, "rb").read()
+                  == open(explicit_path, "rb").read(),
+                  f"{name} expands to {','.join(modes)}")
+            check(os.path.getsize(preset_path) == min(sizes),
+                  f"{name} keeps the smallest of its candidates")
+
+        # "best" was removed in favour of "fast" and "good".
+        run(binary, ["--filter", "best", "-f", rgb_path,
+                     os.path.join(work, "filter-best-removed.png")], expect=2)
+
+        # At most the fourteen concrete strategies may be listed.
+        too_many = ",".join("0" for _ in range(15))
+        run(binary, ["--filter", too_many, "-f", rgb_path,
+                     os.path.join(work, "filter-too-many.png")], expect=2)
+
+        # Several filters are all encoded and the smallest output wins.
+        search_path = os.path.join(work, "search.png")
+        filter_sizes = {}
+        for mode in ("none", "sub", "up", "average", "paeth", "minsum"):
+            dst = os.path.join(work, f"candidate-{mode}.png")
+            run(binary, ["-b", "32", "-p", "2", "--filter", mode, "-f",
+                         search_path, dst])
+            decoded = decode_png(open(dst, "rb").read())
+            check(decoded["raw"] == b"".join(search_rows),
+                  f"filter {mode} search round trip")
+            filter_sizes[mode] = os.path.getsize(dst)
+        best_path = os.path.join(work, "filter-best.png")
+        best_result = run(binary, ["-b", "32", "-p", "2", "-v", "--filter",
+                                   "0,1,2,3,4,5", "-f", search_path,
+                                   best_path])
+        check(os.path.getsize(best_path) == min(filter_sizes.values()),
+              "multiple filters keep the smallest output")
+        check("best of 6" in best_result.stderr,
+              "verbose output reports the candidate count")
+        check(decode_png(open(best_path, "rb").read())["raw"]
+              == b"".join(search_rows), "multiple filters round trip")
+
+        # 14 is not a selectable filter number (auto is internal).
+        run(binary, ["--filter", "14", "-f", rgb_path,
+                     os.path.join(work, "filter-bad.png")], expect=2)
 
         # Interlaced input is de-interlaced and round-trips pixel-exactly.
         for name, rows in (("interlaced", il_rows),
@@ -702,6 +810,19 @@ def main():
                   "symlink output is refused")
             check(not os.path.exists(link_target),
                   "symlink target is not created")
+
+        # Symlink inputs are refused rather than followed.
+        input_link = os.path.join(work, "input-link.png")
+        try:
+            os.symlink(rgb_path, input_link)
+        except (OSError, NotImplementedError):
+            pass
+        else:
+            input_link_result = run(
+                binary, ["-f", input_link,
+                         os.path.join(work, "input-link-out.png")], expect=1)
+            check("regular file" in input_link_result.stderr,
+                  "symlink input is refused")
 
         # Oversized dimensions are rejected before any large allocation.
         huge_ihdr = struct.pack(">IIBBBBB", 1000001, 1, 8, 0, 0, 0, 0)

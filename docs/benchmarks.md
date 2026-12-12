@@ -17,7 +17,7 @@ are in [`benchmarks-dev.md`](benchmarks-dev.md).
 | Memory | 31 GiB |
 | OS | Arch Linux, kernel 7.3.7-zen1 |
 | Compiler | GCC 16.2.1 |
-| pibp | 0.2.0 |
+| pibp | 0.3.0 |
 | Compression | zlib-ng 2.3.3 |
 | Storage | tmpfs (`/tmp`) |
 | Repetitions | five measured runs; best wall time |
@@ -136,7 +136,7 @@ On the 74 images with at least 200 KiB of raw pixels, the default
 - best case: 1.45x smaller
 - 1 of 74 files was worse than Sub; worst case was 0.2% larger
 
-The selected strategies were None on 12 files, adaptive on 32, Up on 8, Paeth
+The selected strategies were None on 12 files, MinSum on 32, Up on 8, Paeth
 on 20, Sub on 1, and Average on 1.  The auto path was 7.0 ms slower than
 `--filter sub` per file at the median (11.7 ms mean, 35.8 ms worst).  Images
 below 64 KiB of filtered data skip the search and use Sub.  Detailed strategy

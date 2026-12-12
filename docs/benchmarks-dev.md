@@ -8,7 +8,7 @@ scaling, and comparison with other encoders are in
 
 The hardware and measurement setup are the same as in
 [`benchmarks.md#setup`](benchmarks.md#setup): an AMD Ryzen 5 5600, tmpfs
-storage, pibp 0.2.0, zlib-ng 2.3.3, five measured runs with the best wall time,
+storage, pibp 0.3.0, zlib-ng 2.3.3, five measured runs with the best wall time,
 level 6, `--filter auto`, and `-p 0` (12 logical CPUs) unless stated otherwise.
 The test images are the 4130x3024 RGB photograph and its square crops described
 in [`benchmarks.md`](benchmarks.md).
@@ -106,7 +106,8 @@ matching the default chunk size.
 The automatic filter mode samples boundary rows from chunks spread across the
 image plus a few contiguous blocks, compresses the sample with each candidate
 strategy, and applies the smallest result to the whole image.  The candidates
-are the six fast strategies: None, Sub, Up, Average, Paeth, and adaptive MinSum.
+are the six fast strategies: None, Sub, Up, Average, Paeth, and MinSum
+(`5` in oxipng filter numbering).
 The sample is capped at 256 KiB, and the sample compression level is capped at
 6, 5, or 4 for images above 16 MiB or 64 MiB of filtered data.  A full six-way
 trial would be too expensive on large images.
@@ -123,7 +124,7 @@ were:
 | Strategy | Files |
 | --- | ---: |
 | None | 12 |
-| adaptive | 32 |
+| MinSum | 32 |
 | Up | 8 |
 | Paeth | 20 |
 | Sub | 1 |
@@ -136,7 +137,7 @@ Compared with always using Sub:
 - best case: 1.45x smaller
 - worst case: 0.2% larger (1 of 74 files was worse than Sub)
 
-The search matched the best of the six fixed/adaptive strategies on 49 of the
+The search matched the best of the six fixed/heuristic strategies on 49 of the
 74 files.  The remaining differences were usually small; sample-based selection
 is not a global optimum, particularly when an image mixes large flat areas with
 detailed regions.  The auto path was 7.0 ms slower than `--filter sub` per file
@@ -161,6 +162,48 @@ identical sizes are omitted from those two columns.  Only
 `bigrams` and `bigent` reduce total output, by about 0.11–0.13%, at 10–21% more
 total encoding time; `entropy` and `brute` are slightly larger overall.  `auto`
 therefore stays on the six fast strategies.
+
+`--filter` accepts the same strategy numbers as oxipng (`0`–`9`) and accepts a
+list such as `--filter 0,1,6-9`.  A list fully encodes every candidate and keeps
+the smallest output, so unlike a single greedy `brute` run it is never larger
+than any listed strategy; the cost is one full encode per candidate.
+
+`all` expands to `0-13` and includes the four pibp extras.  Two shorter presets
+are available: `fast` is `0,13` (`none`, `lz77entropy`) and `good` is
+`0,8,9,13` (`none`, `bigent`, `brute`, `lz77entropy`).
+
+On the 5,496-file corpus (3.81 GB of raw pixels), measured in one run with
+`-b 128 -p 0 -l 6`:
+
+| Preset | Filters | Total output MB | vs all 14 | Wall time |
+| --- | --- | ---: | ---: | ---: |
+| `fast` | `0,13` | 4449.422 | +0.303% | 332 s |
+| `good` | `0,8,9,13` | 4437.598 | +0.036% | 761 s |
+| `all` | `0-13` | 4435.983 | — | 2511 s |
+
+`fast` uses only two full encodes; `good` reaches within 0.036% of all fourteen
+strategies with four.  Brute is part of `good` because it is the most
+CPU-efficient addition: adding it to `fast` (as `9,13`) lowers the total by
+4.48 MB for 114 s.
+
+## Retained extra selectors
+
+Numbers 10–13 are the pibp-specific selectors that ship.  Measurements use the
+13-image category suite and the 298-file real-world sample described in
+[experimental filters](experimental-filters.md).  "vs oracle" is the per-image
+minimum of `lz77`, `lz77entropy`, `bigrams`, `brute`, `runlength`, and
+`conditionalentropy`; CPU is total child user+sys time.
+
+| No. | Strategy | Suite vs oracle | Sample vs oracle | Suite CPU | Sample CPU |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 10 | `runlength` | +0.498% | +2.014% | 3.75 s | 35.9 s |
+| 11 | `conditionalentropy` | +0.465% | +3.397% | 7.62 s | 70.3 s |
+| 12 | `lz77` | +0.275% | +1.305% | 6.69 s | 66.0 s |
+| 13 | `lz77entropy` | +0.027% | +0.336% | 8.80 s | 76.9 s |
+
+`lz77entropy` is the closest to the oracle and beats `brute` on both datasets.
+The other extras are cheaper but lose more size; none replaces `auto` for the
+default.
 
 ## Allocator
 

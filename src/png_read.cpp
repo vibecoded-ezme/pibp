@@ -529,7 +529,7 @@ struct FileReader
     explicit FileReader(const fs::path& path)
     {
         std::error_code error;
-        const fs::file_status status = fs::status(path, error);
+        const fs::file_status status = fs::symlink_status(path, error);
         if (error || !fs::is_regular_file(status)) {
             throw std::runtime_error("'" + path.string() + "' is not a regular file");
         }
@@ -652,7 +652,8 @@ read_png(const fs::path& path, const ReadOptions& options)
             if (length > MAX_ANCILLARY_CHUNK) {
                 throw std::runtime_error("PNG chunk is too large");
             }
-            if (static_cast<uint64_t>(length) > MAX_ANCILLARY_BYTES - ancillaryBytes) {
+            if (ancillaryBytes + static_cast<uint64_t>(length)
+                > MAX_ANCILLARY_BYTES) {
                 throw std::runtime_error("PNG ancillary data is too large");
             }
             chunk.data.resize(length);
@@ -946,6 +947,7 @@ read_png(const fs::path& path, const ReadOptions& options)
     zs.avail_out = static_cast<uInt>(filtered.size());
     const int result = inflate(&zs, Z_FINISH);
     const size_t produced = zs.total_out;
+    const bool consumedAll = zs.avail_in == 0;
     inflateEnd(&zs);
     if (result != Z_STREAM_END) {
         if (result == Z_BUF_ERROR && produced >= filteredSize) {
@@ -955,6 +957,9 @@ read_png(const fs::path& path, const ReadOptions& options)
     }
     if (produced != filteredSize) {
         throw std::runtime_error("PNG image data size does not match IHDR");
+    }
+    if (!consumedAll) {
+        throw std::runtime_error("trailing data after PNG image data");
     }
     filtered.resize(filteredSize);
 

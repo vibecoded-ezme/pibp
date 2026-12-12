@@ -14,6 +14,21 @@
 
 namespace
 {
+// Named presets.  They are ordinary candidate lists: every member is encoded
+// fully and the smallest output wins.
+constexpr int FAST_FILTERS[] = {
+    pibp::FILTER_NONE, pibp::FILTER_LZ77_ENTROPY
+};
+constexpr int GOOD_FILTERS[] = {
+    pibp::FILTER_NONE, pibp::FILTER_BIGENT, pibp::FILTER_BRUTE,
+    pibp::FILTER_LZ77_ENTROPY
+};
+
+// At most the fourteen concrete strategies (0-13) may be listed.  Duplicates
+// above this bound are a usage error; the encoder deduplicates the accepted
+// list.
+constexpr size_t MAX_FILTER_CANDIDATES = pibp::FILTER_LZ77_ENTROPY + 1;
+
 struct CliOptions
 {
     pibp::EncodeOptions encode;
@@ -40,8 +55,17 @@ usage()
         "                 (0 = all logical CPUs, default)\n"
         "  -l N           Compression level 0..9 (default 6)\n"
         "      --cutoff N Single-shot threshold in KiB (default: same as -b)\n"
-        "      --filter F Row filter: none, sub, up, average, paeth,\n"
-        "                 adaptive, entropy, bigrams, bigent, brute, or auto\n"
+        "      --filter LIST Row filters in oxipng order 0-9, comma-separated:\n"
+        "                     0 none, 1 sub, 2 up, 3 average, 4 paeth,\n"
+        "                     5 minsum, 6 entropy, 7 bigrams, 8 bigent, 9 brute\n"
+        "                     pibp extras: 10 runlength, 11 conditionalentropy,\n"
+        "                     12 lz77, 13 lz77entropy\n"
+        "                     Names and ranges such as 0-13 are accepted;\n"
+        "                     all = 0-13, fast = 0,13, good = 0,8,9,13.\n"
+        "                     auto searches the six fast strategies.  Several\n"
+        "                     filters are all encoded and the smallest output\n"
+        "                     wins.\n"
+        "                 Default: auto\n"
         "  -o FILE        Output path (alternative to positional OUTPUT)\n"
         "  -f             Overwrite an existing output file\n"
         "  -v             Print chunk, decode, and size information\n"
@@ -74,58 +98,137 @@ parse_u64(const char* text, uint64_t& value)
 }
 
 bool
-parse_filter(const char* text, int& filter)
+all_digits(const std::string& text)
 {
-    if (std::strcmp(text, "adaptive") == 0) {
-        filter = 5;
-        return true;
-    }
-    if (std::strcmp(text, "auto") == 0) {
-        filter = 6;
-        return true;
-    }
-    if (std::strcmp(text, "none") == 0) {
-        filter = 0;
-        return true;
-    }
-    if (std::strcmp(text, "sub") == 0) {
-        filter = 1;
-        return true;
-    }
-    if (std::strcmp(text, "up") == 0) {
-        filter = 2;
-        return true;
-    }
-    if (std::strcmp(text, "average") == 0) {
-        filter = 3;
-        return true;
-    }
-    if (std::strcmp(text, "paeth") == 0) {
-        filter = 4;
-        return true;
-    }
-    if (std::strcmp(text, "entropy") == 0) {
-        filter = 7;
-        return true;
-    }
-    if (std::strcmp(text, "bigrams") == 0) {
-        filter = 8;
-        return true;
-    }
-    if (std::strcmp(text, "bigent") == 0) {
-        filter = 9;
-        return true;
-    }
-    if (std::strcmp(text, "brute") == 0) {
-        filter = 10;
-        return true;
-    }
-    uint64_t value = 0;
-    if (!parse_u64(text, value) || value > 10) {
+    if (text.empty()) {
         return false;
     }
-    filter = static_cast<int>(value);
+    for (char c : text) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+    }
     return true;
+}
+
+bool
+parse_filter_name(const std::string& text, int& filter)
+{
+    if (text == "none") {
+        filter = pibp::FILTER_NONE;
+    } else if (text == "sub") {
+        filter = pibp::FILTER_SUB;
+    } else if (text == "up") {
+        filter = pibp::FILTER_UP;
+    } else if (text == "average") {
+        filter = pibp::FILTER_AVERAGE;
+    } else if (text == "paeth") {
+        filter = pibp::FILTER_PAETH;
+    } else if (text == "adaptive" || text == "minsum") {
+        filter = pibp::FILTER_MIN_SUM;
+    } else if (text == "entropy") {
+        filter = pibp::FILTER_ENTROPY;
+    } else if (text == "bigrams") {
+        filter = pibp::FILTER_BIGRAMS;
+    } else if (text == "bigent") {
+        filter = pibp::FILTER_BIGENT;
+    } else if (text == "brute") {
+        filter = pibp::FILTER_BRUTE;
+    } else if (text == "runlength") {
+        filter = pibp::FILTER_RUN_LENGTH;
+    } else if (text == "conditionalentropy") {
+        filter = pibp::FILTER_CONDITIONAL_ENTROPY;
+    } else if (text == "lz77" || text == "lz77matchpotential") {
+        filter = pibp::FILTER_LZ77;
+    } else if (text == "lz77entropy") {
+        filter = pibp::FILTER_LZ77_ENTROPY;
+    } else if (text == "auto") {
+        filter = pibp::FILTER_AUTO;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+std::string
+trim(const std::string& text)
+{
+    const size_t first = text.find_first_not_of(" \t");
+    if (first == std::string::npos) {
+        return {};
+    }
+    const size_t last = text.find_last_not_of(" \t");
+    return text.substr(first, last - first + 1);
+}
+
+// Parse oxipng-compatible filter lists such as "0,1,6-9" or
+// "none,sub,entropy".  "all" expands to 0-13; "fast" and "good" expand to the
+// named presets above.  Strategies are appended in the order given.
+bool
+parse_filter_list(const std::string& text, std::vector<int>& filters)
+{
+    const size_t before = filters.size();
+    size_t start = 0;
+    while (start <= text.size()) {
+        const size_t comma = text.find(',', start);
+        const size_t end = comma == std::string::npos ? text.size() : comma;
+        const std::string token = trim(text.substr(start, end - start));
+        if (token.empty()) {
+            return false;
+        }
+        if (token == "all") {
+            for (int value = pibp::FILTER_NONE;
+                 value <= pibp::FILTER_LZ77_ENTROPY; ++value) {
+                filters.push_back(value);
+            }
+        } else if (token == "fast") {
+            for (int value : FAST_FILTERS) {
+                filters.push_back(value);
+            }
+        } else if (token == "good") {
+            for (int value : GOOD_FILTERS) {
+                filters.push_back(value);
+            }
+        } else {
+            const size_t dash = token.find('-');
+            if (dash != std::string::npos) {
+                if (token.find('-', dash + 1) != std::string::npos) {
+                    return false;
+                }
+                const std::string lowText = trim(token.substr(0, dash));
+                const std::string highText = trim(token.substr(dash + 1));
+                uint64_t low = 0;
+                uint64_t high = 0;
+                if (!parse_u64(lowText.c_str(), low)
+                    || !parse_u64(highText.c_str(), high)
+                    || low > high || high > pibp::FILTER_LZ77_ENTROPY) {
+                    return false;
+                }
+                for (uint64_t value = low; value <= high; ++value) {
+                    filters.push_back(static_cast<int>(value));
+                }
+            } else {
+                uint64_t value = 0;
+                int filter = 0;
+                if (all_digits(token)) {
+                    if (!parse_u64(token.c_str(), value)
+                        || value > pibp::FILTER_LZ77_ENTROPY) {
+                        return false;
+                    }
+                    filters.push_back(static_cast<int>(value));
+                } else if (parse_filter_name(token, filter)) {
+                    filters.push_back(filter);
+                } else {
+                    return false;
+                }
+            }
+        }
+        if (comma == std::string::npos) {
+            break;
+        }
+        start = comma + 1;
+    }
+    return filters.size() != before;
 }
 
 bool
@@ -211,8 +314,14 @@ parse_options(int argc, char** argv, CliOptions& options)
                 std::fprintf(stderr, "pibp: --filter needs a value\n");
                 return false;
             }
-            if (!parse_filter(argv[index], options.encode.filter)) {
+            if (!parse_filter_list(argv[index], options.encode.filters)) {
                 std::fprintf(stderr, "pibp: invalid --filter value '%s'\n", argv[index]);
+                return false;
+            }
+            if (options.encode.filters.size() > MAX_FILTER_CANDIDATES) {
+                std::fprintf(stderr,
+                             "pibp: too many --filter candidates (max %zu)\n",
+                             MAX_FILTER_CANDIDATES);
                 return false;
             }
             continue;

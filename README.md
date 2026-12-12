@@ -1,12 +1,41 @@
 # pibp
 
-`pibp` (parallel independent blocks for PNG) is a parallel PNG re-encoder.
-It reads an existing PNG or APNG, re-filters its rows, and compresses the
-image data in independent chunks.  Its own multi-chunk output carries a
-private `piBP` chunk so a later run can decode those chunks in parallel.
+`pibp` (parallel independent blocks for PNG) is a parallel PNG/APNG re-encoder.
+It reads an existing image, re-filters its rows, and compresses the pixel data
+in independent chunks.  The output is an ordinary PNG; its own multi-chunk
+files also carry a private `piBP` chunk so a later run can decode those chunks
+in parallel.
 
-Palette and bit-depth reduction are not implemented yet; the pixel format is
+- Parallel encoding with zlib-ng and independent IDAT chunks.
+- Standard zlib stream; any PNG decoder can read the output.
+- Parallel `piBP` decoding for files produced by `pibp`.
+- APNG animation chunks preserved byte-for-byte.
+- Adam7 input de-interlaced and written as a progressive image.
+- Strict chunk, palette, APNG, and `piBP` validation.
+- Oxipng-compatible filter numbering, `all`, `fast`, `good`, and extras.
+- Bounded memory for untrusted input; atomic output replacement.
+
+Palette and bit-depth reduction are not implemented; the pixel format is
 preserved.
+
+## Quick start
+
+Requirements: CMake ≥ 3.17, a C++17 compiler, pthreads, and git.  Python 3 is
+needed for the tests.
+
+```bash
+make
+./build/pibp input.png output.png
+```
+
+Install under `$HOME/.local`:
+
+```bash
+make install PREFIX=$HOME/.local
+```
+
+Static glibc, musl with Zig or clang, mimalloc, sanitizers, and cross-builds
+are covered in the [build guide](docs/build.md).
 
 ## Usage
 
@@ -14,6 +43,9 @@ preserved.
 pibp input.png output.png
 pibp -b 128 -p 0 input.png output.png
 pibp -b 64 -l 9 --filter adaptive input.png output.png
+pibp --filter 0,1,6,7,8,9 input.png output.png
+pibp --filter fast input.png output.png
+pibp --filter good input.png output.png
 ```
 
 Options:
@@ -24,7 +56,15 @@ Options:
                (0 = all logical CPUs, default)
 -l N           Compression level 0..9 (default 6)
     --cutoff N Single-shot threshold in KiB (default: same as -b)
-    --filter F Row filter: 0..4, adaptive, or auto (default)
+    --filter L Row filters in oxipng order, comma-separated:
+               0 none, 1 sub, 2 up, 3 average, 4 paeth, 5 minsum,
+               6 entropy, 7 bigrams, 8 bigent, 9 brute
+                Names and ranges such as 0-13 are accepted.
+                all = 0-13; fast = 0,13; good = 0,8,9,13.
+                auto is a pibp-only keyword.
+                pibp extras: 10 runlength, 11 conditionalentropy,
+                12 lz77, 13 lz77entropy
+               Default: auto
 -o FILE        Output path (alternative to positional OUTPUT)
 -f             Overwrite an existing output file
 -v             Print chunk, decode, and size information
@@ -32,160 +72,66 @@ Options:
 -V, --version  Show the version
 ```
 
-`--cutoff` controls when the encoder uses one compressed chunk (with no worker
-pipeline) instead of the parallel path.  `--cutoff 0` always uses the chunked
-path; a very large cutoff always uses the single-shot path.
+The filter numbers match oxipng's `-f`/`--filters`.  A list encodes every
+candidate fully and keeps the smallest output, so it is never worse than the
+best listed candidate.  `all` means `0-13`.  Two shorter presets are available:
+`fast` is `0,13` (None and LZ77Entropy) and `good` is `0,8,9,13` (None, BigEnt,
+Brute, and LZ77Entropy).  `auto` remains the default: it samples the six fast
+strategies instead of fully encoding every candidate.  `--cutoff` controls when
+the encoder uses one chunk instead of the parallel path.
 
-The defaults are **auto filter search, 128 KiB chunk size, and 128 KiB
-cutoff**, based on the measurements in
-[`docs/benchmarks-dev.md`](docs/benchmarks-dev.md).  On a 12-thread
-machine, 128 KiB keeps medium images parallel while costing about 1–2% in
-ratio on them and about 3% on a large detailed photograph compared with
-512 KiB.  Below roughly 128 KiB of filtered data, one-shot and chunked
-encoding are equally fast.  Use a larger `-b` when ratio matters more; use
-`-l 9` only when encoding time is not a concern.
-The `bench/sweep.py` helper reproduces the chunk-size, cutoff, and thread-scaling
-measurements.  On the 37 MB test image at level 6, `-p 12` is about 1.7× faster
-than single-threaded libdeflate, 2.0× faster than single-threaded zlib-ng, and
-6.6× faster than single-threaded zlib; at level 9 it is about 2.3×, 4.1×, and
-12× faster, with a ratio within 1.5% of the best single-stream result.
-User-facing results are in `docs/benchmarks.md`; the defaults and their
-supporting measurements are in `docs/benchmarks-dev.md`.
+The extra strategies are numbered 10 `runlength`, 11 `conditionalentropy`,
+12 `lz77`, and 13 `lz77entropy`.  They still emit only standard PNG filter
+bytes.  Rejected experiments and their measured results are documented in
+[experimental filters](docs/experimental-filters.md).
 
-## How it works
+## Compatibility
 
-- A normal PNG is inflated and unfiltered sequentially.  If the input carries
-  valid `piBP` metadata, has at least 256 KiB of filtered data, and more than
-  one worker is available, each chunk is inflated independently and its rows
-  are unfiltered in parallel.  Adam7 interlaced inputs are de-interlaced and
-  written back as progressive images.
-- Rows are grouped into chunks of roughly `-b` bytes of filtered data.  The
-  first row of every chunk uses only `None` or `Sub`, so each chunk can later
-  be unfiltered without the previous chunk.
-- The default filter strategy is `auto`: a sample of boundary rows plus a few
-  contiguous blocks is compressed with each of `None`, `Sub`, `Up`, `Average`,
-  `Paeth`, and the per-row adaptive heuristic.  The smallest sample wins and
-  the whole image uses that strategy.  `--filter` can force one strategy.
-- Each chunk is compressed with zlib-ng's raw DEFLATE encoder.  Non-final
-  chunks end with `Z_SYNC_FLUSH`; the last chunk ends with `Z_FINISH`.
-- The chunks are concatenated into one standard zlib stream inside the IDAT
-  chunks, with a normal zlib header and Adler-32.  Standard PNG decoders read
-  the result without any special support.
-- PNG ancillary chunks are preserved in their original before/after IDAT
-  positions.  The IDAT chunks are rewritten.
-- APNG animation chunks (`acTL`, `fcTL`, `fdAT`) are preserved byte-for-byte.
-  Only the default image in IDAT is re-encoded, so the animation frames keep
-  their original compressed data.
+Output uses only standard PNG filters 0–4 and one standard zlib stream.
+Ancillary chunks keep their original before/after-IDAT positions; APNG frames
+are preserved.  The private `piBP` chunk is ancillary and ignored by other
+decoders; removing it leaves a valid PNG.
 
-## piBP chunk
+The input must be a regular file and is not followed through symlinks.  Output
+paths that are symlinks or non-regular files are refused, and `-f` will not
+replace the input file itself.
 
-When the image uses more than one chunk, `pibp` writes a private ancillary
-chunk named `piBP` after the image data and other trailing chunks, just before
-`IEND`.  The chunk name is private
-(`i`), ancillary (`p`), reserved-bit-clean (`B`), and unsafe-to-copy (`P`), so
-editors that modify the image should drop it.  The payload is big-endian:
+## Layout
 
 ```text
-u8   version (1)
-u8   flags (bit 0: independent chunks, bit 1: constrained first-row filters,
-            bit 2: IDAT boundaries match chunks)
-u16  reserved
-u32  target chunk size in bytes
-u32  chunk count
-u64  total uncompressed filtered bytes
-u8   zlib header size (2)
-u8   zlib Adler-32 trailer size (4)
-u16  reserved
-per chunk:
-  u64  offset of the raw DEFLATE bytes in the concatenated IDAT payload
-  u32  compressed size
-  u32  uncompressed size
+pibp/
+├── bench/
+├── cmake/
+├── config/
+├── docs/
+├── include/
+├── src/
+├── tests/
+├── .gitignore
+├── CMakeLists.txt
+├── Makefile
+├── LICENSE
+└── README.md
 ```
 
-The offsets are absolute within the concatenated IDAT payload.  For the first
-chunk the raw DEFLATE data starts after the two-byte zlib header; the last
-chunk's compressed size excludes the four-byte Adler-32 trailer.  To decode in
-parallel, `pibp` inflates each chunk independently after appending an empty
-fixed-Huffman final block to the non-final ones, unfilters the rows of each
-chunk, and combines the per-chunk Adler-32 values before checking the trailer.
-The metadata must be IDAT-aligned: each entry has to match exactly one IDAT
-chunk, and the offsets, sizes, zlib wrapper, and checksum must all agree.  Any
-mismatch is rejected instead of being silently ignored.
+The build fetches pinned dependency sources into the build directory; they are
+not committed.
 
-The metadata is written after the image data so the encoder can stream IDAT
-chunks without buffering the whole compressed image first.  A seekable decoder
-can scan the chunk list, find `piBP`, and then seek back to the IDAT data.
+## Documentation
 
-## Resource limits
+- [Build guide](docs/build.md): requirements, CMake options, install, static
+  glibc, musl with Zig or clang, mimalloc, tests, and dependencies.
+- [Design](docs/design.md): pipeline, independent chunks, filter selection,
+  parallel encoding/decoding, threading, and trade-offs.
+- [Technical notes](docs/technical.md): `piBP` wire format, IDAT/zlib layout,
+  validation rules, resource limits, and I/O safety.
+- [Benchmarks](docs/benchmarks.md): throughput, ratio, thread scaling, and
+  comparison with zlib, zlib-ng, and libdeflate.
+- [Developer benchmarks](docs/benchmarks-dev.md): chunk size, cutoff, filter
+  search, allocator, and the measurements behind the defaults.
+- [Experimental filters](docs/experimental-filters.md): additional selectors,
+  their scoring rules, and measured results.
 
-Untrusted input is bounded so a malformed file cannot request an arbitrarily
-large allocation:
+## License
 
-- image width and height: at most 1,000,000 pixels each
-- raw pixel data: at most 512 MiB
-- filtered scanline data: at most 512 MiB plus 1 MiB of filter bytes
-- compressed IDAT data: at most 512 MiB
-- input file: at most 1 GiB
-- stored ancillary chunks: at most 256 MiB total and 64 MiB each
-
-The input must be a regular file.  Output paths that are symlinks or
-non-regular files are refused, and `-f` will not replace the input file itself.
-Chunk types, chunk ordering, PLTE/tRNS combinations, APNG sequence numbers and
-frame bounds, IDAT continuity, and trailing data after `IEND` are validated
-strictly; malformed files are rejected.
-
-## Build
-
-```bash
-make
-make V=1 O=/tmp/pibp-build
-make STATIC=1
-```
-
-The binary is `build/pibp`.  The build fetches zlib-ng 2.3.3 and uses the
-zlib-compatible API.  `make V=1` shows compiler commands, `make O=dir` changes
-the build directory, and `make install DESTDIR=stage PREFIX=/usr` stages an
-install.  `make help` lists all targets and variables.
-
-A fully static glibc build is available with `make STATIC=1`.  Zig can target
-musl with its bundled libc and libc++, so no separate musl C++ toolchain is
-needed:
-
-```bash
-make musl
-make install-musl PREFIX=$HOME/.local
-```
-
-Set `ZIG=/path/to/zig` if Zig is not in `PATH`.  `make musl` enables mimalloc
-by default.  **On musl, mimalloc is highly recommended**: it removes most of
-musl's allocator overhead under the parallel encoder and decoder.  Measured on
-the 4130×3024 test image, it improved parallel `piBP` decoding by about 12%,
-end-to-end encoding by 8–17%, and small-image encoding by up to 50%, at a
-cost of roughly 7–38 MiB of additional peak RSS.  Disable it with
-`make musl MUSL_MIMALLOC=0`; use `make MIMALLOC=1` for an optional mimalloc
-glibc build.
-
-The equivalent CMake command is:
-
-```bash
-cmake -S . -B build-musl -DCMAKE_TOOLCHAIN_FILE=cmake/musl-zig.cmake \
-  -DPIBP_STATIC=ON -DPIBP_MIMALLOC=ON
-cmake --build build-musl -j
-```
-
-`make install PREFIX=$HOME/.local` installs the glibc binary and documentation;
-`make install-musl` installs the musl build.
-
-## Limitations
-
-- Interlaced input is always written back as a progressive (non-interlaced)
-  image.  Interlaced APNG is rejected because de-interlacing the default image
-  would make the animation frames inconsistent.
-- A `piBP` chunk is always validated.  Parallel decoding uses multiple
-  workers only when there is at least 256 KiB of filtered data; smaller files
-  decode the independent chunks on one worker.  Files without `piBP` use the
-  regular sequential decoder.
-- The encoder does not implement palette/bit-depth reduction.  It re-encodes
-  the existing pixel format.
-- Adaptive filtering and chunking trade some ratio for parallel speed.  Use a
-  larger `-b` for better ratio and a smaller one for more parallelism.
+MIT; see [LICENSE](LICENSE).

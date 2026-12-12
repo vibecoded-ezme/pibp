@@ -117,18 +117,6 @@ paeth(uint8_t a, uint8_t b, uint8_t c)
     return pb <= pc ? b : c;
 }
 
-constexpr int FILTER_NONE = 0;
-constexpr int FILTER_SUB = 1;
-constexpr int FILTER_UP = 2;
-constexpr int FILTER_AVERAGE = 3;
-constexpr int FILTER_PAETH = 4;
-constexpr int FILTER_MIN_SUM = 5;
-constexpr int FILTER_AUTO = 6;
-constexpr int FILTER_ENTROPY = 7;
-constexpr int FILTER_BIGRAMS = 8;
-constexpr int FILTER_BIGENT = 9;
-constexpr int FILTER_BRUTE = 10;
-
 // oxipng's Brute strategy: each row is scored by compressing it together with
 // a few previous lines.  Level 1 is the useful range for that trial.
 constexpr int BRUTE_LINES = 3;
@@ -207,6 +195,9 @@ struct FilterScratch
     std::vector<uint32_t> seen;
     std::vector<uint32_t> counts;
     std::vector<uint16_t> touched;
+    std::vector<int32_t> lz_table;
+    std::vector<uint64_t> lz_head;
+    uint32_t lz_generation{ 0 };
     uint32_t generation{ 0 };
 
     uint32_t next_generation()
@@ -390,6 +381,353 @@ choose_bigram_filter(const uint8_t* row,
     return best;
 }
 
+void
+fill_bigram_counts(const uint8_t* data,
+                   size_t size,
+                   FilterScratch& scratch)
+{
+    const uint32_t generation = scratch.next_generation();
+    scratch.touched.clear();
+    for (size_t i = 1; i < size; ++i) {
+        const uint16_t pair = static_cast<uint16_t>(
+            (static_cast<unsigned>(data[i - 1]) << 8U) | data[i]);
+        if (scratch.seen[pair] != generation) {
+            scratch.seen[pair] = generation;
+            scratch.counts[pair] = 0;
+            scratch.touched.push_back(pair);
+        }
+        ++scratch.counts[pair];
+    }
+}
+
+uint8_t
+choose_run_length_filter(const uint8_t* row,
+                         const uint8_t* previous,
+                         size_t rowBytes,
+                         size_t bpp,
+                         uint8_t maxFilter,
+                         FilterScratch& scratch)
+{
+    uint8_t best = 0;
+    uint64_t bestScore = 0;
+    for (uint8_t filter = 0; filter <= maxFilter; ++filter) {
+        apply_filter(scratch.line.data(), filter, row, previous, rowBytes, bpp);
+        const uint8_t* data = scratch.line.data() + 1;
+        uint64_t score = rowBytes == 0 ? 0 : 1;
+        for (size_t i = 1; i < rowBytes; ++i) {
+            score += data[i] != data[i - 1] ? 1U : 0U;
+        }
+        if (filter == 0 || score < bestScore) {
+            best = filter;
+            bestScore = score;
+        }
+    }
+    return best;
+}
+
+uint8_t
+choose_conditional_entropy_filter(const uint8_t* row,
+                                  const uint8_t* previous,
+                                  size_t rowBytes,
+                                  size_t bpp,
+                                  uint8_t maxFilter,
+                                  FilterScratch& scratch)
+{
+    uint8_t best = 0;
+    int64_t bestScore = 0;
+    for (uint8_t filter = 0; filter <= maxFilter; ++filter) {
+        apply_filter(scratch.line.data(), filter, row, previous, rowBytes, bpp);
+        const uint8_t* data = scratch.line.data() + 1;
+        std::array<uint32_t, 256> byteCounts{};
+        for (size_t i = 0; i + 1 < rowBytes; ++i) {
+            ++byteCounts[data[i]];
+        }
+        fill_bigram_counts(data, rowBytes, scratch);
+        uint64_t pairScore = 0;
+        for (uint16_t pair : scratch.touched) {
+            pairScore += ilog2i(scratch.counts[pair]);
+        }
+        const int64_t score = static_cast<int64_t>(pairScore)
+            - static_cast<int64_t>(histogram_score(byteCounts));
+        if (filter == 0 || score > bestScore) {
+            best = filter;
+            bestScore = score;
+        }
+    }
+    return best;
+}
+
+template <typename Score>
+uint8_t
+choose_with_score(const uint8_t* row,
+                  const uint8_t* previous,
+                  size_t rowBytes,
+                  size_t bpp,
+                  uint8_t maxFilter,
+                  FilterScratch& scratch,
+                  bool lowerIsBetter,
+                  Score score)
+{
+    uint8_t best = 0;
+    int64_t bestValue = 0;
+    for (uint8_t filter = 0; filter <= maxFilter; ++filter) {
+        apply_filter(scratch.line.data(), filter, row, previous, rowBytes, bpp);
+        const int64_t value = static_cast<int64_t>(
+            score(scratch.line.data() + 1, rowBytes, scratch));
+        if (filter == 0
+            || (lowerIsBetter ? value < bestValue : value > bestValue)) {
+            best = filter;
+            bestValue = value;
+        }
+    }
+    return best;
+}
+
+uint64_t
+lz77_score(const uint8_t* data, size_t size, FilterScratch& scratch)
+{
+    if (size < 3) {
+        return 0;
+    }
+    size_t tableSize = 16;
+    while (tableSize < size && tableSize < (1U << 16)) {
+        tableSize <<= 1;
+    }
+    if (scratch.lz_table.size() < tableSize) {
+        scratch.lz_table.resize(tableSize);
+    }
+    std::fill(scratch.lz_table.begin(),
+              scratch.lz_table.begin() + static_cast<std::ptrdiff_t>(tableSize),
+              -1);
+    unsigned bits = 0;
+    for (size_t value = tableSize; value > 1; value >>= 1) {
+        ++bits;
+    }
+    const unsigned shift = 32U - bits;
+    auto hash = [&data, shift](size_t position) {
+        const uint32_t key = (static_cast<uint32_t>(data[position]) << 16U)
+            | (static_cast<uint32_t>(data[position + 1]) << 8U)
+            | static_cast<uint32_t>(data[position + 2]);
+        return (key * 2654435761U) >> shift;
+    };
+
+    uint64_t covered = 0;
+    size_t position = 0;
+    while (position + 2 < size) {
+        const size_t slot = hash(position);
+        const int32_t previous = scratch.lz_table[slot];
+        scratch.lz_table[slot] = static_cast<int32_t>(position);
+        constexpr size_t MAX_DISTANCE = 32768;
+        constexpr size_t MAX_MATCH = 258;
+        if (previous >= 0
+            && position - static_cast<size_t>(previous) <= MAX_DISTANCE
+            && data[previous] == data[position]
+            && data[previous + 1] == data[position + 1]
+            && data[previous + 2] == data[position + 2]) {
+            size_t length = 3;
+            const size_t limit = std::min(MAX_MATCH, size - position);
+            while (length < limit
+                   && data[static_cast<size_t>(previous) + length]
+                       == data[position + length]) {
+                ++length;
+            }
+            covered += length;
+            for (size_t next = position + 1;
+                 next < position + length && next + 2 < size; ++next) {
+                scratch.lz_table[hash(next)] = static_cast<int32_t>(next);
+            }
+            position += length;
+        } else {
+            ++position;
+        }
+    }
+    return covered;
+}
+
+uint8_t
+choose_lz77_filter(const uint8_t* row,
+                   const uint8_t* previous,
+                   size_t rowBytes,
+                   size_t bpp,
+                   uint8_t maxFilter,
+                   FilterScratch& scratch)
+{
+    return choose_with_score(
+        row, previous, rowBytes, bpp, maxFilter, scratch, false,
+        [](const uint8_t* data, size_t size, FilterScratch& state) {
+            return lz77_score(data, size, state);
+        });
+}
+
+constexpr std::array<uint16_t, 29> LZ_LENGTH_BASE{
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43,
+    51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
+};
+constexpr std::array<uint8_t, 29> LZ_LENGTH_EXTRA{
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3,
+    4, 4, 4, 4, 5, 5, 5, 5, 0
+};
+constexpr std::array<uint16_t, 30> LZ_DISTANCE_BASE{
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257,
+    385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289,
+    16385, 24577
+};
+constexpr std::array<uint8_t, 30> LZ_DISTANCE_EXTRA{
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8,
+    9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+};
+
+size_t
+lz_length_code(size_t length)
+{
+    size_t index = 0;
+    while (index + 1 < LZ_LENGTH_BASE.size()
+           && length >= LZ_LENGTH_BASE[index + 1]) {
+        ++index;
+    }
+    return index;
+}
+
+size_t
+lz_distance_code(size_t distance)
+{
+    size_t index = 0;
+    while (index + 1 < LZ_DISTANCE_BASE.size()
+           && distance >= LZ_DISTANCE_BASE[index + 1]) {
+        ++index;
+    }
+    return index;
+}
+
+// Entropy-cost LZ77 estimate: one candidate per 3-byte hash, longest-match
+// greedy selection, then the cost of the literal/length and distance symbol
+// distributions plus the length/distance extra bits.
+uint64_t
+lz77_entropy_score(const uint8_t* data, size_t size, FilterScratch& scratch)
+{
+    if (size < 3) {
+        return 0;
+    }
+    constexpr size_t WINDOW = 32768;
+    size_t tableSize = 16;
+    while (tableSize < size && tableSize < (1U << 16)) {
+        tableSize <<= 1;
+    }
+    if (scratch.lz_head.size() < tableSize) {
+        scratch.lz_head.resize(tableSize);
+    }
+    if (++scratch.lz_generation == 0) {
+        std::fill(scratch.lz_head.begin(), scratch.lz_head.end(), 0);
+        scratch.lz_generation = 1;
+    }
+    const uint32_t generation = scratch.lz_generation;
+    unsigned hashBits = 0;
+    for (size_t value = tableSize; value > 1; value >>= 1) {
+        ++hashBits;
+    }
+    const unsigned shift = 32U - hashBits;
+    auto hash_at = [&data, shift](size_t position) {
+        const uint32_t key = (static_cast<uint32_t>(data[position]) << 16U)
+            | (static_cast<uint32_t>(data[position + 1]) << 8U)
+            | static_cast<uint32_t>(data[position + 2]);
+        return (key * 2654435761U) >> shift;
+    };
+    auto previous_at = [&scratch, generation](size_t slot) {
+        const uint64_t entry = scratch.lz_head[slot];
+        if (static_cast<uint32_t>(entry >> 32U) != generation) {
+            return -1;
+        }
+        return static_cast<int32_t>((entry & 0xFFFFFFFFU) - 1U);
+    };
+    auto insert = [&](size_t position, size_t slot) {
+        scratch.lz_head[slot] = (static_cast<uint64_t>(generation) << 32U)
+            | static_cast<uint64_t>(position + 1U);
+    };
+
+    std::array<uint32_t, 286> litlenFreq{};
+    std::array<uint32_t, 30> distanceFreq{};
+    uint64_t extraBits = 0;
+    size_t position = 0;
+    while (position + 2 < size) {
+        const size_t slot = hash_at(position);
+        const int32_t candidate = previous_at(slot);
+        insert(position, slot);
+        size_t length = 0;
+        size_t distance = 0;
+        if (candidate >= 0 && static_cast<size_t>(candidate) < position) {
+            const size_t previous = static_cast<size_t>(candidate);
+            distance = position - previous;
+            if (distance <= WINDOW && data[previous] == data[position]
+                && data[previous + 1] == data[position + 1]
+                && data[previous + 2] == data[position + 2]) {
+                length = 3;
+                const size_t limit = std::min<size_t>(258, size - position);
+                while (length < limit
+                       && data[previous + length] == data[position + length]) {
+                    ++length;
+                }
+            }
+        }
+        if (length >= 3) {
+            const size_t lengthIndex = lz_length_code(length);
+            const size_t distanceIndex = lz_distance_code(distance);
+            ++litlenFreq[257 + lengthIndex];
+            ++distanceFreq[distanceIndex];
+            extraBits += LZ_LENGTH_EXTRA[lengthIndex]
+                + LZ_DISTANCE_EXTRA[distanceIndex];
+            for (size_t skipped = position + 1;
+                 skipped < position + length && skipped + 2 < size;
+                 ++skipped) {
+                insert(skipped, hash_at(skipped));
+            }
+            position += length;
+        } else {
+            ++litlenFreq[data[position]];
+            ++position;
+        }
+    }
+    while (position < size) {
+        ++litlenFreq[data[position]];
+        ++position;
+    }
+    ++litlenFreq[256];
+
+    uint64_t litlenCount = 0;
+    uint64_t litlenScore = 0;
+    for (uint32_t frequency : litlenFreq) {
+        if (frequency != 0) {
+            litlenCount += frequency;
+            litlenScore += ilog2i(frequency);
+        }
+    }
+    uint64_t distanceCount = 0;
+    uint64_t distanceScore = 0;
+    for (uint32_t frequency : distanceFreq) {
+        if (frequency != 0) {
+            distanceCount += frequency;
+            distanceScore += ilog2i(frequency);
+        }
+    }
+    return ilog2i(static_cast<uint32_t>(litlenCount)) - litlenScore
+        + ilog2i(static_cast<uint32_t>(distanceCount)) - distanceScore
+        + extraBits;
+}
+
+uint8_t
+choose_lz77_entropy_filter(const uint8_t* row,
+                           const uint8_t* previous,
+                           size_t rowBytes,
+                           size_t bpp,
+                           uint8_t maxFilter,
+                           FilterScratch& scratch)
+{
+    return choose_with_score(
+        row, previous, rowBytes, bpp, maxFilter, scratch, true,
+        [](const uint8_t* data, size_t size, FilterScratch& state) {
+            return lz77_entropy_score(data, size, state);
+        });
+}
+
 uint8_t
 choose_filter(const uint8_t* row,
               const uint8_t* previous,
@@ -417,6 +755,34 @@ choose_filter(const uint8_t* row,
         }
         return choose_bigram_filter(row, previous, rowBytes, bpp, maxFilter,
                                     mode, *scratch);
+    }
+    if (mode == FILTER_RUN_LENGTH) {
+        if (scratch == nullptr) {
+            throw std::runtime_error("missing PNG filter scratch buffer");
+        }
+        return choose_run_length_filter(row, previous, rowBytes, bpp,
+                                        maxFilter, *scratch);
+    }
+    if (mode == FILTER_CONDITIONAL_ENTROPY) {
+        if (scratch == nullptr) {
+            throw std::runtime_error("missing PNG filter scratch buffer");
+        }
+        return choose_conditional_entropy_filter(row, previous, rowBytes, bpp,
+                                                 maxFilter, *scratch);
+    }
+    if (mode == FILTER_LZ77) {
+        if (scratch == nullptr) {
+            throw std::runtime_error("missing PNG filter scratch buffer");
+        }
+        return choose_lz77_filter(row, previous, rowBytes, bpp, maxFilter,
+                                  *scratch);
+    }
+    if (mode == FILTER_LZ77_ENTROPY) {
+        if (scratch == nullptr) {
+            throw std::runtime_error("missing PNG filter scratch buffer");
+        }
+        return choose_lz77_entropy_filter(row, previous, rowBytes, bpp,
+                                          maxFilter, *scratch);
     }
     throw std::runtime_error("invalid PNG filter strategy");
 }
@@ -520,12 +886,16 @@ filter_name(int mode)
         case 2: return "up";
         case 3: return "average";
         case 4: return "paeth";
-        case 5: return "adaptive";
-        case 6: return "auto";
-        case 7: return "entropy";
-        case 8: return "bigrams";
-        case 9: return "bigent";
-        case 10: return "brute";
+        case 5: return "minsum";
+        case 6: return "entropy";
+        case 7: return "bigrams";
+        case 8: return "bigent";
+        case 9: return "brute";
+        case 10: return "runlength";
+        case 11: return "conditionalentropy";
+        case 12: return "lz77";
+        case 13: return "lz77entropy";
+        case 14: return "auto";
         default: return "unknown";
     }
 }
@@ -817,7 +1187,11 @@ filter_group(const Image& image,
         }
     };
 
-    if (filterMode == FILTER_BIGRAMS || filterMode == FILTER_BIGENT) {
+    if (filterMode == FILTER_BIGRAMS || filterMode == FILTER_BIGENT
+        || filterMode == FILTER_RUN_LENGTH
+        || filterMode == FILTER_CONDITIONAL_ENTROPY
+        || filterMode == FILTER_LZ77
+        || filterMode == FILTER_LZ77_ENTROPY) {
         FilterScratch scratch(stride);
         filter_rows(&scratch);
     } else {
@@ -1000,10 +1374,8 @@ create_temp_file(const fs::path& path, fs::path& tempPath)
     throw std::runtime_error("cannot create a unique temporary output file");
 }
 
-}  // namespace
-
-EncodeStats
-write_png(const fs::path& path, const Image& image, const EncodeOptions& options)
+void
+validate_image(const Image& image)
 {
     if (image.width == 0 || image.height == 0
         || image.width > MAX_IMAGE_DIMENSION
@@ -1023,24 +1395,29 @@ write_png(const fs::path& path, const Image& image, const EncodeOptions& options
     if (image.raw.size() != rawSize) {
         throw std::runtime_error("image data size does not match its dimensions");
     }
+}
+
+EncodeStats
+encode_candidate(const fs::path& path,
+                 const Image& image,
+                 const EncodeOptions& options,
+                 int filterMode,
+                 fs::path& temp)
+{
+    validate_image(image);
 
     const size_t chunkSize = std::min(MAX_CHUNK,
         std::max<size_t>(4096, options.chunkSize == 0 ? MAX_CHUNK : options.chunkSize));
     const size_t cutoff = std::min(MAX_CHUNK, options.cutoff);
     const std::vector<RowGroup> groups = make_groups(image, chunkSize, cutoff);
     const size_t totalGroups = groups.size();
+    if (totalGroups > MAX_PIBP_ENTRIES) {
+        throw std::runtime_error("PNG row group count exceeds the piBP limit");
+    }
     const size_t poolThreads = thread_count(options.threads);
     const size_t threads = totalGroups == 1 ? 1 : poolThreads;
     const int level = std::max(0, std::min(9, options.level));
-    int filterMode = options.filter;
-    if (filterMode == FILTER_AUTO) {
-        filterMode = select_filter(image, groups, level, poolThreads);
-        if (options.verbose) {
-            std::fprintf(stderr, "filter: %s\n", filter_name(filterMode));
-        }
-    }
 
-    fs::path temp;
     FILE* out = create_temp_file(path, temp);
 
     EncodeStats stats;
@@ -1134,48 +1511,12 @@ write_png(const fs::path& path, const Image& image, const EncodeOptions& options
         }
         out = nullptr;
 
-        std::error_code renameError;
-        fs::rename(temp, path, renameError);
-        if (renameError) {
-            // Windows does not replace an existing destination with rename().
-            std::error_code existsError;
-            if (fs::exists(path, existsError)) {
-                std::error_code removeError;
-                fs::remove(path, removeError);
-                if (!removeError) {
-                    fs::rename(temp, path, renameError);
-                }
-            }
-            if (renameError) {
-                throw std::runtime_error("cannot replace '" + path.string()
-                                         + "': " + renameError.message());
-            }
-        }
-
         std::error_code sizeError;
-        stats.outputBytes = static_cast<size_t>(fs::file_size(path, sizeError));
+        stats.outputBytes = static_cast<size_t>(fs::file_size(temp, sizeError));
         if (sizeError) {
             stats.outputBytes = 0;
         }
         stats.compressedBytes = static_cast<size_t>(idatOffset);
-        if (options.verbose) {
-            if (image.deinterlaced) {
-                std::fprintf(stderr, "interlace: Adam7 input de-interlaced\n");
-            }
-            if (image.animated) {
-                std::fprintf(stderr, "apng: %u animation frame%s preserved\n",
-                             image.animationFrames,
-                             image.animationFrames == 1 ? "" : "s");
-            }
-            std::fprintf(stderr,
-                         "%s: %ux%u, %zu chunk%s, %s -> %s (%.3fx)\n",
-                         path.string().c_str(), image.width, image.height,
-                         totalGroups, totalGroups == 1 ? "" : "s",
-                         format_size(image.raw.size()).c_str(),
-                         format_size(stats.outputBytes).c_str(),
-                         stats.outputBytes == 0 ? 0.0
-                             : static_cast<double>(image.raw.size()) / stats.outputBytes);
-        }
     } catch (...) {
         if (out != nullptr) {
             std::fclose(out);
@@ -1185,6 +1526,127 @@ write_png(const fs::path& path, const Image& image, const EncodeOptions& options
         throw;
     }
     return stats;
+}
+
+}  // namespace
+
+EncodeStats
+write_png(const fs::path& path, const Image& image, const EncodeOptions& options)
+{
+    validate_image(image);
+
+    std::vector<int> requested = options.filters;
+    if (requested.empty()) {
+        requested.push_back(options.filter);
+    }
+    for (int mode : requested) {
+        if (mode < FILTER_NONE || mode > FILTER_AUTO) {
+            throw std::runtime_error("invalid filter strategy");
+        }
+    }
+
+    const size_t chunkSize = std::min(MAX_CHUNK,
+        std::max<size_t>(4096, options.chunkSize == 0 ? MAX_CHUNK : options.chunkSize));
+    const size_t cutoff = std::min(MAX_CHUNK, options.cutoff);
+    const size_t poolThreads = thread_count(options.threads);
+    const int level = std::max(0, std::min(9, options.level));
+    if (std::find(requested.begin(), requested.end(), FILTER_AUTO)
+        != requested.end()) {
+        const std::vector<RowGroup> groups = make_groups(image, chunkSize, cutoff);
+        const int selected = select_filter(image, groups, level, poolThreads);
+        for (int& mode : requested) {
+            if (mode == FILTER_AUTO) {
+                mode = selected;
+            }
+        }
+    }
+
+    // Duplicates would only encode the same bytes twice.
+    std::vector<int> modes;
+    modes.reserve(requested.size());
+    for (int mode : requested) {
+        if (std::find(modes.begin(), modes.end(), mode) == modes.end()) {
+            modes.push_back(mode);
+        }
+    }
+
+    std::vector<fs::path> temps;
+    std::vector<EncodeStats> results;
+    temps.reserve(modes.size());
+    results.reserve(modes.size());
+    size_t best = 0;
+    try {
+        for (size_t i = 0; i < modes.size(); ++i) {
+            fs::path temp;
+            results.push_back(encode_candidate(path, image, options, modes[i],
+                                               temp));
+            temps.push_back(std::move(temp));
+            if (results[i].outputBytes < results[best].outputBytes) {
+                best = i;
+            }
+        }
+    } catch (...) {
+        for (const fs::path& temp : temps) {
+            std::error_code ignored;
+            fs::remove(temp, ignored);
+        }
+        throw;
+    }
+
+    std::error_code renameError;
+    fs::rename(temps[best], path, renameError);
+    if (renameError) {
+        // Windows does not replace an existing destination with rename().
+        std::error_code existsError;
+        if (fs::exists(path, existsError)) {
+            std::error_code removeError;
+            fs::remove(path, removeError);
+            if (!removeError) {
+                fs::rename(temps[best], path, renameError);
+            }
+        }
+        if (renameError) {
+            for (const fs::path& temp : temps) {
+                std::error_code ignored;
+                fs::remove(temp, ignored);
+            }
+            throw std::runtime_error("cannot replace '" + path.string()
+                                     + "': " + renameError.message());
+        }
+    }
+    for (size_t i = 0; i < temps.size(); ++i) {
+        if (i != best) {
+            std::error_code ignored;
+            fs::remove(temps[i], ignored);
+        }
+    }
+
+    if (options.verbose) {
+        if (image.deinterlaced) {
+            std::fprintf(stderr, "interlace: Adam7 input de-interlaced\n");
+        }
+        if (image.animated) {
+            std::fprintf(stderr, "apng: %u animation frame%s preserved\n",
+                         image.animationFrames,
+                         image.animationFrames == 1 ? "" : "s");
+        }
+        std::fprintf(stderr, "filter: %s", filter_name(modes[best]));
+        if (modes.size() > 1) {
+            std::fprintf(stderr, " (best of %zu)", modes.size());
+        }
+        std::fputc('\n', stderr);
+        std::fprintf(stderr,
+                     "%s: %ux%u, %zu chunk%s, %s -> %s (%.3fx)\n",
+                     path.string().c_str(), image.width, image.height,
+                     results[best].chunks,
+                     results[best].chunks == 1 ? "" : "s",
+                     format_size(image.raw.size()).c_str(),
+                     format_size(results[best].outputBytes).c_str(),
+                     results[best].outputBytes == 0 ? 0.0
+                         : static_cast<double>(image.raw.size())
+                             / results[best].outputBytes);
+    }
+    return results[best];
 }
 
 }  // namespace pibp

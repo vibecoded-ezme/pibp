@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.17)
-project(pibp VERSION 0.2.0 LANGUAGES C CXX)
+project(pibp VERSION 0.3.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -72,6 +72,14 @@ if(PIBP_MIMALLOC)
     GIT_REPOSITORY https://github.com/microsoft/mimalloc.git
     GIT_TAG a959ed113802407dfc01bc6a53a5a60fc6ec6f54)
   FetchContent_MakeAvailable(mimalloc)
+  # The override aliases differ only by a const qualifier, which trips clang's
+  # -Wattribute-alias.  Suppress it for this third-party target only.  Zig's
+  # clang driver does not know this option.
+  if(CMAKE_C_COMPILER_ID MATCHES "Clang"
+     AND NOT CMAKE_C_COMPILER MATCHES "zig"
+     AND TARGET mimalloc-static)
+    target_compile_options(mimalloc-static PRIVATE -Wno-attribute-alias)
+  endif()
 endif()
 
 configure_file(config/pibp_version.h.in
@@ -110,7 +118,11 @@ if(PIBP_STATIC)
   elseif(APPLE)
     message(WARNING "pibp: fully static executables are not supported on macOS")
   else()
-    target_link_options(pibp PRIVATE -static -no-pie)
+    target_link_options(pibp PRIVATE -static)
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+      # GCC is configured with --enable-default-pie on many distributions.
+      target_link_options(pibp PRIVATE -no-pie)
+    endif()
     set_target_properties(pibp PROPERTIES POSITION_INDEPENDENT_CODE OFF)
   endif()
 endif()
@@ -140,5 +152,8 @@ endif()
 
 include(GNUInstallDirs)
 install(TARGETS pibp RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}" COMPONENT pibp)
-install(FILES README.md LICENSE docs/benchmarks.md docs/benchmarks-dev.md
+install(FILES README.md LICENSE
         DESTINATION "${CMAKE_INSTALL_DOCDIR}" COMPONENT pibp OPTIONAL)
+install(FILES docs/build.md docs/design.md docs/technical.md
+        docs/benchmarks.md docs/benchmarks-dev.md docs/experimental-filters.md
+        DESTINATION "${CMAKE_INSTALL_DOCDIR}/docs" COMPONENT pibp OPTIONAL)
