@@ -91,13 +91,19 @@ def frame_data(rows):
 
 
 def make_apng(width, height, depth, color_type, rows, frames,
-              default_in_animation=True):
+              default_in_animation=True, interlace=False, split_fdat=False,
+              frame_ops=None, extras=(), num_plays=0):
     """Build a small APNG.  Each frame is (rows, x, y, delay_num, delay_den)."""
-    compressed = frame_data(rows)
-    ihdr = struct.pack(">IIBBBBB", width, height, depth, color_type, 0, 0, 0)
+    compressed = (zlib.compress(
+        interlaced_raw(width, height, depth, color_type, rows), 6)
+        if interlace else frame_data(rows))
+    ihdr = struct.pack(">IIBBBBB", width, height, depth, color_type, 0, 0,
+                       1 if interlace else 0)
     frame_count = len(frames) + (1 if default_in_animation else 0)
-    out = [PNG_SIG, make_chunk(b"IHDR", ihdr),
-           make_chunk(b"acTL", struct.pack(">II", frame_count, 0))]
+    out = [PNG_SIG, make_chunk(b"IHDR", ihdr)]
+    out.extend(make_chunk(kind, data) for kind, data in extras)
+    out.extend([make_chunk(b"acTL",
+                           struct.pack(">II", frame_count, num_plays))])
     sequence = 0
     if default_in_animation:
         out.append(make_chunk(b"fcTL", struct.pack(
@@ -105,16 +111,26 @@ def make_apng(width, height, depth, color_type, rows, frames,
         sequence += 1
     for start in range(0, len(compressed), 97):
         out.append(make_chunk(b"IDAT", compressed[start:start + 97]))
-    for frame_rows, x, y, delay_num, delay_den in frames:
+    for index, (frame_rows, x, y, delay_num, delay_den) in enumerate(frames):
         bits = CHANNELS[color_type] * depth
         frame_width = len(frame_rows[0]) * 8 // bits
+        dispose, blend = frame_ops[index] if frame_ops else (0, 0)
         out.append(make_chunk(b"fcTL", struct.pack(
             ">IIIIIHHBB", sequence, frame_width, len(frame_rows),
-            x, y, delay_num, delay_den, 0, 0)))
+            x, y, delay_num, delay_den, dispose, blend)))
         sequence += 1
-        data = frame_data(frame_rows)
-        out.append(make_chunk(b"fdAT", struct.pack(">I", sequence) + data))
-        sequence += 1
+        data = (zlib.compress(
+            interlaced_raw(frame_width, len(frame_rows), depth, color_type,
+                           frame_rows), 6)
+            if interlace else frame_data(frame_rows))
+        if split_fdat and len(data) > 1:
+            middle = len(data) // 2
+            parts = (data[:middle], data[middle:])
+        else:
+            parts = (data,)
+        for part in parts:
+            out.append(make_chunk(b"fdAT", struct.pack(">I", sequence) + part))
+            sequence += 1
     out.append(make_chunk(b"IEND", b""))
     return b"".join(out)
 
@@ -185,22 +201,143 @@ def unfilter(data, width, height, depth, color_type):
     return bytes(raw)
 
 
+def deinterlace(filtered, width, height, depth, color_type):
+    """Undo Adam7 pass layout using the same pass geometry as the encoder."""
+    channels = CHANNELS[color_type]
+    bits = channels * depth
+    pixel_bytes = bits // 8
+    row_bytes = (width * bits + 7) // 8
+    raw = bytearray(row_bytes * height)
+    offset = 0
+    for x0, y0, dx, dy in ADAM7:
+        pw = pass_extent(width, x0, dx)
+        ph = pass_extent(height, y0, dy)
+        if not pw or not ph:
+            continue
+        pass_row_bytes = (pw * bits + 7) // 8
+        stride = pass_row_bytes + 1
+        size = stride * ph
+        if offset + size > len(filtered):
+            raise AssertionError("truncated Adam7 pass data")
+        pass_raw = unfilter(filtered[offset:offset + size], pw, ph,
+                            depth, color_type)
+        offset += size
+        for py in range(ph):
+            y = y0 + py * dy
+            src = pass_raw[py * pass_row_bytes:(py + 1) * pass_row_bytes]
+            for px in range(pw):
+                x = x0 + px * dx
+                if depth >= 8:
+                    dst = y * row_bytes + x * pixel_bytes
+                    raw[dst:dst + pixel_bytes] = \
+                        src[px * pixel_bytes:(px + 1) * pixel_bytes]
+                else:
+                    src_bit = px * depth
+                    value = ((src[src_bit // 8]
+                              >> (8 - depth - src_bit % 8))
+                             & ((1 << depth) - 1))
+                    dst_bit = x * depth
+                    shift = 8 - depth - dst_bit % 8
+                    byte = y * row_bytes + dst_bit // 8
+                    raw[byte] = ((raw[byte]
+                                  & ~(((1 << depth) - 1) << shift))
+                                 | (value << shift))
+    if offset != len(filtered):
+        raise AssertionError("trailing Adam7 pass data")
+    return bytes(raw)
+
+
 def decode_png(data):
     chunks = parse_chunks(data)
     if chunks[0][0] != b"IHDR":
         raise AssertionError("first chunk is not IHDR")
     width, height, depth, color_type, comp, filt, interlace = struct.unpack(
         ">IIBBBBB", chunks[0][1])
-    if comp != 0 or filt != 0 or interlace != 0:
+    if comp != 0 or filt != 0:
         raise AssertionError("unsupported input PNG")
     compressed = b"".join(payload for kind, payload in chunks if kind == b"IDAT")
     filtered = zlib.decompress(compressed)
-    raw = unfilter(filtered, width, height, depth, color_type)
+    if interlace == 0:
+        raw = unfilter(filtered, width, height, depth, color_type)
+    elif interlace == 1:
+        raw = deinterlace(filtered, width, height, depth, color_type)
+    else:
+        raise AssertionError("unsupported input PNG interlace method")
     return {
         "width": width, "height": height, "depth": depth,
         "color": color_type, "raw": raw, "chunks": chunks,
         "filtered_size": len(filtered),
     }
+
+
+def decode_apng(data):
+    """Decode the default image and every animation frame."""
+    base = decode_png(data)
+    chunks = base["chunks"]
+    width, height, depth, color_type, _, _, interlace = struct.unpack(
+        ">IIBBBBB", chunks[0][1])
+    frames = []
+    actl = None
+    pending = None
+    frame_bytes = b""
+
+    def finish():
+        nonlocal pending, frame_bytes
+        if pending is None:
+            return
+        if pending["default"]:
+            raw = base["raw"]
+        else:
+            filtered = zlib.decompress(frame_bytes)
+            if interlace == 0:
+                raw = unfilter(filtered, pending["width"],
+                               pending["height"], depth, color_type)
+            elif interlace == 1:
+                raw = deinterlace(filtered, pending["width"],
+                                  pending["height"], depth, color_type)
+            else:
+                raise AssertionError("unsupported APNG interlace method")
+        frame = dict(pending)
+        frame["raw"] = raw
+        frames.append(frame)
+        pending = None
+        frame_bytes = b""
+
+    saw_idat = False
+    for kind, payload in chunks:
+        if kind == b"acTL":
+            actl = struct.unpack(">II", payload)
+        elif kind == b"fcTL":
+            finish()
+            sequence, fw, fh, fx, fy, delay_num, delay_den, dispose, blend = \
+                struct.unpack(">IIIIIHHBB", payload)
+            pending = {
+                "sequence": sequence, "width": fw, "height": fh,
+                "x": fx, "y": fy, "delay_num": delay_num,
+                "delay_den": delay_den, "dispose": dispose,
+                "blend": blend, "default": not saw_idat,
+            }
+        elif kind == b"IDAT":
+            saw_idat = True
+        elif kind == b"fdAT":
+            frame_bytes += payload[4:]
+        elif kind == b"IEND":
+            finish()
+    return {"default": base, "frames": frames, "actl": actl}
+
+
+def png_row_filters(data):
+    """Return the per-row filter bytes of a progressive pibp output."""
+    decoded = decode_png(data)
+    idat = b"".join(payload for kind, payload in decoded["chunks"]
+                    if kind == b"IDAT")
+    filtered = zlib.decompress(idat)
+    bits = CHANNELS[decoded["color"]] * decoded["depth"]
+    row_bytes = (decoded["width"] * bits + 7) // 8
+    stride = row_bytes + 1
+    if len(filtered) != stride * decoded["height"]:
+        raise AssertionError("filtered size does not match image dimensions")
+    return [filtered[y * stride] for y in range(decoded["height"])]
 
 
 def parse_pibp(payload):
@@ -446,18 +583,68 @@ def main():
                                 (x * y + frame * 31) & 0xFF))
                 rows.append(bytes(row))
             apng_frames.append((rows, frame * 3, frame * 2, 10, 100))
-        apng = make_apng(64, 48, 8, 2, apng_rows, apng_frames)
+        apng = make_apng(64, 48, 8, 2, apng_rows, apng_frames,
+                         split_fdat=True, frame_ops=((1, 1), (2, 0)))
         with open(os.path.join(work, "apng.png"), "wb") as handle:
             handle.write(apng)
 
-        # Interlaced APNG cannot be de-interlaced without breaking its frames.
-        il_apng = make_interlaced_png(
+        # APNG where the default image is not part of the animation.
+        apng_plain = make_apng(64, 48, 8, 2, apng_rows, apng_frames,
+                               default_in_animation=False, num_plays=3)
+        with open(os.path.join(work, "apng-plain.png"), "wb") as handle:
+            handle.write(apng_plain)
+
+        # Interlaced APNG with interlaced default image and frame data.
+        il_apng = make_apng(64, 48, 8, 2, apng_rows, apng_frames,
+                            interlace=True, split_fdat=True)
+        with open(os.path.join(work, "apng-interlaced.png"), "wb") as handle:
+            handle.write(il_apng)
+
+        # Interlaced APNG whose default image supplies the only frame.
+        il_apng_default = make_interlaced_png(
             64, 48, 8, 2, apng_rows,
             extras=[(b"acTL", struct.pack(">II", 1, 0)),
                     (b"fcTL", struct.pack(">IIIIIHHBB", 0, 64, 48, 0, 0,
                                           10, 100, 0, 0))])
-        with open(os.path.join(work, "apng-interlaced.png"), "wb") as handle:
-            handle.write(il_apng)
+        with open(os.path.join(work, "apng-interlaced-default.png"),
+                  "wb") as handle:
+            handle.write(il_apng_default)
+
+        # 4-bit palette APNG with a sub-rectangle frame.
+        pal_apng_rows = []
+        for y in range(24):
+            row = bytearray()
+            for x in range(0, 32, 2):
+                row.append((((x + y) & 0x0F) << 4)
+                           | ((x + y + 1) & 0x0F))
+            pal_apng_rows.append(bytes(row))
+        pal_frame_rows = []
+        for y in range(10):
+            row = bytearray()
+            for x in range(0, 16, 2):
+                row.append((((x + y + 3) & 0x0F) << 4)
+                           | ((x + y + 4) & 0x0F))
+            pal_frame_rows.append(bytes(row))
+        pal_apng = make_apng(
+            32, 24, 4, 3, pal_apng_rows,
+            [(pal_frame_rows, 5, 4, 7, 50)],
+            extras=[(b"PLTE", palette[:(1 << 4) * 3])])
+        with open(os.path.join(work, "apng-palette.png"), "wb") as handle:
+            handle.write(pal_apng)
+
+        # 16-bit RGB APNG frame.
+        apng16_frame_rows = []
+        for y in range(6):
+            row = bytearray()
+            for x in range(6):
+                row.extend(struct.pack(">HHH", (x * 3000 + y) & 0xFFFF,
+                                       (y * 2000 + x) & 0xFFFF,
+                                       (x * y * 7) & 0xFFFF))
+            apng16_frame_rows.append(bytes(row))
+        apng16 = make_apng(16, 16, 16, 2, rgb16_rows,
+                           [(apng16_frame_rows, 2, 3, 5, 60)])
+        with open(os.path.join(work, "apng-16bit.png"), "wb") as handle:
+            handle.write(apng16)
 
         # Ancillary text chunk.
         meta_rows = [rgb_row(y, 32) for y in range(32)]
@@ -878,6 +1065,112 @@ def main():
                               "rb").read(),
                       f"bigram family {spec} reuses score decisions")
 
+        # Cross-family reuse: the LZ77 pair and the bigram family can be
+        # requested together in either order.  Each family's first candidate
+        # performs its own shared analysis, so no candidate may consume an
+        # unset or stale decision buffer from the other family.
+        ui_width, ui_height, ui_seed = 96, 128, 2
+
+        def ui_hash(x, y, salt):
+            value = (x * 0x9E3779B1 ^ y * 0x85EBCA77
+                     ^ salt * 0xC2B2AE3D) & 0xFFFFFFFF
+            value ^= value >> 16
+            value = (value * 0x7FEB352D) & 0xFFFFFFFF
+            value ^= value >> 15
+            value = (value * 0x846CA68B) & 0xFFFFFFFF
+            return value & 0xFF
+
+        ui_rows = []
+        for y in range(ui_height):
+            row = bytearray()
+            for x in range(ui_width):
+                band = (y // 12) % 3
+                value = (30, 200, 120)[band]
+                rect_x = ui_hash(0, ui_seed, 1) % 16
+                if 8 <= y < ui_height - 8 and rect_x <= x < rect_x + 40:
+                    value = (230, 60, 60)[(ui_seed + band) % 3]
+                if y % 12 == 0:
+                    value = 20
+                if x % 24 == 0:
+                    value = 10
+                if (16 < y < ui_height - 16 and 60 <= x < ui_width - 40
+                        and (y % 4) in (1, 2)
+                        and ui_hash(x // 3, y, ui_seed) % 5 != 0):
+                    value = 0 if ui_seed % 2 else 255
+                row.extend((value, (value * 3) & 0xFF,
+                            (value ^ 0x5A) & 0xFF))
+            ui_rows.append(bytes(row))
+        ui_png = os.path.join(work, "ui.png")
+        with open(ui_png, "wb") as handle:
+            handle.write(make_png(ui_width, ui_height, 8, 2, ui_rows))
+
+        cross_images = (
+            ("search", pair_image, b"".join(search_rows)),
+            ("ui", ui_png, b"".join(ui_rows)),
+            ("solid", solid_path, solid_raw),
+        )
+        cross_combos = (
+            "12,13", "13,12",
+            "7,8,11", "11,8,7",
+            "12,13,7,8,11", "12,7,13,8,11", "13,12,7,8,11",
+            "7,8,11,12,13", "7,12,8,13,11", "11,8,7,13,12",
+        )
+        for image_name, image_path, expected_raw in cross_images:
+            standalone = {}
+            for mode in ("7", "8", "11", "12", "13"):
+                dst = os.path.join(work, f"cross-{image_name}-{mode}.png")
+                run(binary, ["-b", "32", "-p", "2", "--filter", mode, "-f",
+                             image_path, dst])
+                data = open(dst, "rb").read()
+                decoded = decode_png(data)
+                check(decoded["raw"] == expected_raw,
+                      f"cross {image_name} {mode} round trip")
+                standalone[mode] = {
+                    "bytes": data,
+                    "size": len(data),
+                    "filters": png_row_filters(data),
+                    "shape": (decoded["width"], decoded["height"],
+                              decoded["depth"], decoded["color"]),
+                }
+            if image_name == "ui":
+                # The first LZ77 candidate is the one that would skip the
+                # bigram analysis in an affected implementation, so keep an
+                # image where a bigram candidate wins and its decisions show.
+                check(min(standalone[mode]["size"] for mode in ("7", "8", "11"))
+                      < min(standalone[mode]["size"] for mode in ("12", "13")),
+                      "cross ui image exercises a bigram winner")
+            for spec in cross_combos:
+                members = spec.split(",")
+                dst = os.path.join(
+                    work, f"cross-{image_name}-{spec.replace(',', '-')}.png")
+                result = run(binary, ["-b", "32", "-p", "2", "-v",
+                                      "--filter", spec, "-f", image_path,
+                                      dst])
+                check(f"best of {len(members)}" in result.stderr,
+                      f"cross {image_name} {spec} evaluates every candidate")
+                data = open(dst, "rb").read()
+                decoded = decode_png(data)
+                check(decoded["raw"] == expected_raw,
+                      f"cross {image_name} {spec} round trip")
+                check(len(data) == min(standalone[mode]["size"]
+                                       for mode in members),
+                      f"cross {image_name} {spec} keeps the smallest")
+                expected = members[0]
+                for mode in members[1:]:
+                    if standalone[mode]["size"] < standalone[expected]["size"]:
+                        expected = mode
+                check((decoded["width"], decoded["height"], decoded["depth"],
+                       decoded["color"]) == standalone[expected]["shape"],
+                      f"cross {image_name} {spec} keeps the image shape")
+                check(data == standalone[expected]["bytes"],
+                      f"cross {image_name} {spec} matches standalone output")
+                check(png_row_filters(data)
+                      == standalone[expected]["filters"],
+                      f"cross {image_name} {spec} reuses row decisions")
+                idat_count = sum(1 for kind, _ in decoded["chunks"]
+                                 if kind == b"IDAT")
+                check_pibp(decoded, idat_count)
+
         # "best" was removed in favour of "fast" and "good".
         run(binary, ["--filter", "best", "-f", rgb_path,
                      os.path.join(work, "filter-best-removed.png")], expect=2)
@@ -928,32 +1221,192 @@ def main():
                        sum(1 for kind, _ in decoded["chunks"]
                            if kind == b"IDAT"))
 
-        # APNG keeps its animation chunks while the default image is
-        # re-encoded.
-        apng_src = parse_chunks(open(os.path.join(work, "apng.png"), "rb").read())
-        apng_out = os.path.join(work, "apng-out.png")
-        run(binary, ["-b", "4", "-p", "2", "-f",
-                     os.path.join(work, "apng.png"), apng_out])
-        apng_decoded = decode_png(open(apng_out, "rb").read())
-        check(apng_decoded["raw"] == b"".join(apng_rows),
-              "APNG default image round trip")
-        for kind in (b"acTL", b"fcTL", b"fdAT"):
-            before = [payload for name, payload in apng_src if name == kind]
-            after = [payload for name, payload in apng_decoded["chunks"]
-                     if name == kind]
-            check(before == after, f"{kind} preserved")
-        check(sum(1 for kind, _ in apng_decoded["chunks"] if kind == b"piBP") == 1,
-              "APNG output carries piBP")
-        check_pibp(apng_decoded,
-                   sum(1 for kind, _ in apng_decoded["chunks"]
-                       if kind == b"IDAT"))
+        # --interlace writes Adam7 output as a single stream for testing.
+        for name, rows in (("interlaced", il_rows),
+                           ("interlaced-1bit", il1_rows),
+                           ("interlaced-4bit", il4_rows)):
+            dst = os.path.join(work, name + "-adam7.png")
+            result = run(binary, ["-b", "4", "-p", "2", "-f", "-v",
+                                  "--interlace",
+                                  os.path.join(work, name + ".png"), dst])
+            data = open(dst, "rb").read()
+            decoded = decode_png(data)
+            check(decoded["raw"] == b"".join(rows),
+                  f"{name} interlaced encode round trip")
+            interlace = struct.unpack(">IIBBBBB", decoded["chunks"][0][1])[6]
+            check(interlace == 1, f"{name} output is interlaced")
+            check("writing Adam7 output" in result.stderr,
+                  f"{name} reports interlaced output")
+            check_pibp(decoded, 1)
 
-        # Interlaced APNG cannot be de-interlaced without breaking its frames.
-        apng_il_out = os.path.join(work, "apng-interlaced-out.png")
-        run(binary, [os.path.join(work, "apng-interlaced.png"), apng_il_out],
+        # Interlaced auto selects per pass.  These images are small enough
+        # that the sample covers every row, so it must not be worse than any
+        # uniform fast strategy.
+        for name in ("interlaced", "interlaced-1bit", "interlaced-4bit"):
+            src = os.path.join(work, name + ".png")
+            sizes = {}
+            for mode in ("0", "1", "2", "3", "4", "5"):
+                dst = os.path.join(work, f"{name}-auto-{mode}.png")
+                run(binary, ["-b", "4", "-p", "2", "-f", "--interlace",
+                             "--filter", mode, src, dst])
+                sizes[mode] = os.path.getsize(dst)
+            auto = os.path.join(work, f"{name}-auto.png")
+            run(binary, ["-b", "4", "-p", "2", "-f", "--interlace",
+                         "--filter", "auto", src, auto])
+            check(os.path.getsize(auto) <= min(sizes.values()),
+                  f"{name} interlaced auto is no worse than fixed strategies")
+
+        # A larger image exercises the sampled per-pass auto selection.
+        large_adam7 = os.path.join(work, "adam7-large.png")
+        large_result = run(binary, ["-b", "32", "-p", "2", "-f", "-v",
+                                    "--interlace", search_path, large_adam7])
+        large_decoded = decode_png(open(large_adam7, "rb").read())
+        check(large_decoded["raw"] == b"".join(search_rows),
+              "large interlaced auto round trip")
+        large_interlace = struct.unpack(
+            ">IIBBBBB", large_decoded["chunks"][0][1])[6]
+        check(large_interlace == 1, "large interlaced output is interlaced")
+        check("filter: auto" in large_result.stderr,
+              "large interlaced output reports auto selection")
+        check_pibp(large_decoded, 1)
+
+        # Interlaced output must be decodable and must round-trip through the
+        # reader back to the same progressive bytes as the source.
+        for mode in ("0", "9", "13"):
+            dst = os.path.join(work, f"adam7-{mode}.png")
+            run(binary, ["-b", "4", "-p", "2", "-f", "--interlace",
+                         "--filter", mode,
+                         os.path.join(work, "interlaced.png"), dst])
+            back = os.path.join(work, f"adam7-{mode}-back.png")
+            run(binary, ["-b", "4", "-p", "2", "-f", "--filter", mode,
+                         dst, back])
+            progressive = os.path.join(work, f"adam7-{mode}-progressive.png")
+            run(binary, ["-b", "4", "-p", "2", "-f", "--filter", mode,
+                         os.path.join(work, "interlaced.png"), progressive])
+            check(open(back, "rb").read() == open(progressive, "rb").read(),
+                  f"interlaced {mode} decodes back to progressive output")
+
+        # Candidate selection still works for interlaced output.
+        adam7_multi = os.path.join(work, "adam7-multi.png")
+        multi_result = run(binary, ["-b", "4", "-p", "2", "-f", "-v",
+                                    "--interlace", "--filter", "0,13",
+                                    os.path.join(work, "interlaced.png"),
+                                    adam7_multi])
+        check("best of 2" in multi_result.stderr,
+              "interlaced output evaluates every candidate")
+        check(decode_png(open(adam7_multi, "rb").read())["raw"]
+              == b"".join(il_rows), "interlaced multi-filter round trip")
+
+        def check_apng(before, after, label):
+            check(before["actl"] == after["actl"],
+                  f"{label} acTL preserved")
+            check(len(before["frames"]) == len(after["frames"]),
+                  f"{label} frame count preserved")
+            for index, (old, new) in enumerate(zip(before["frames"],
+                                                   after["frames"])):
+                for key in ("width", "height", "x", "y", "delay_num",
+                            "delay_den", "dispose", "blend"):
+                    check(old[key] == new[key],
+                          f"{label} frame {index} {key} preserved")
+                check(old["raw"] == new["raw"],
+                      f"{label} frame {index} pixels round trip")
+
+        # APNG frame data is decoded and re-encoded; fcTL metadata and the
+        # default-image relationship are preserved.
+        for name in ("apng", "apng-plain", "apng-interlaced",
+                     "apng-interlaced-default", "apng-palette",
+                     "apng-16bit"):
+            source = os.path.join(work, name + ".png")
+            dst = os.path.join(work, name + "-out.png")
+            run(binary, ["-b", "4", "-p", "2", "-f", source, dst])
+            before = decode_apng(open(source, "rb").read())
+            after = decode_apng(open(dst, "rb").read())
+            check_apng(before, after, name)
+            check(after["default"]["raw"] == before["default"]["raw"],
+                  f"{name} default image round trip")
+            interlace = struct.unpack(
+                ">IIBBBBB", after["default"]["chunks"][0][1])[6]
+            check(interlace == 0, f"{name} output is progressive")
+            check_pibp(after["default"],
+                       sum(1 for kind, _ in after["default"]["chunks"]
+                           if kind == b"IDAT"))
+            again = os.path.join(work, name + "-again.png")
+            run(binary, ["-b", "4", "-p", "2", "-f", dst, again])
+            check_apng(after, decode_apng(open(again, "rb").read()),
+                       f"{name} piBP round trip")
+
+        # Frame filtering follows the selected strategy.
+        apng_ref = decode_apng(
+            open(os.path.join(work, "apng.png"), "rb").read())
+        for mode in ("0", "9", "13"):
+            dst = os.path.join(work, f"apng-filter-{mode}.png")
+            run(binary, ["-b", "4", "-p", "2", "-f", "--filter", mode,
+                         os.path.join(work, "apng.png"), dst])
+            check_apng(apng_ref, decode_apng(open(dst, "rb").read()),
+                       f"apng filter {mode}")
+
+        # Adam7 APNG output interlaces the default image and every frame.
+        for name in ("apng", "apng-plain", "apng-interlaced",
+                     "apng-interlaced-default", "apng-palette",
+                     "apng-16bit"):
+            source = os.path.join(work, name + ".png")
+            dst = os.path.join(work, name + "-adam7-out.png")
+            run(binary, ["-b", "4", "-p", "2", "-f", "--interlace",
+                         source, dst])
+            before = decode_apng(open(source, "rb").read())
+            after = decode_apng(open(dst, "rb").read())
+            check_apng(before, after, f"{name} interlaced")
+            interlace = struct.unpack(
+                ">IIBBBBB", after["default"]["chunks"][0][1])[6]
+            check(interlace == 1, f"{name} interlaced output is Adam7")
+            check(not any(kind == b"piBP"
+                          for kind, _ in after["default"]["chunks"]),
+                  f"{name} interlaced output omits piBP")
+            check_pibp(after["default"], 1)
+
+        # Brute filtering also works for interlaced frames.
+        apng_brute = os.path.join(work, "apng-interlaced-brute.png")
+        run(binary, ["-b", "4", "-p", "2", "-f", "--interlace",
+                     "--filter", "9", os.path.join(work, "apng.png"),
+                     apng_brute])
+        check_apng(apng_ref, decode_apng(open(apng_brute, "rb").read()),
+                   "apng interlaced brute")
+
+        # APNG fcTL dispose/blend operations must be in range.
+        apng_src = parse_chunks(open(os.path.join(work, "apng.png"),
+                                     "rb").read())
+        bad_apng = []
+        seen_default = False
+        for kind, payload in apng_src:
+            if kind == b"fcTL":
+                if seen_default:
+                    payload = payload[:24] + bytes((payload[24], 2))
+                else:
+                    seen_default = True
+            bad_apng.append(make_chunk(kind, payload))
+        bad_apng_path = os.path.join(work, "apng-bad-blend.png")
+        with open(bad_apng_path, "wb") as handle:
+            handle.write(PNG_SIG + b"".join(bad_apng))
+        bad_blend = run(
+            binary, ["-f", bad_apng_path,
+                     os.path.join(work, "apng-bad-blend-out.png")],
             expect=1)
-        check(not os.path.exists(apng_il_out),
-              "interlaced APNG rejection leaves no output")
+        check("invalid APNG fcTL" in bad_blend.stderr,
+              "invalid APNG blend operation is rejected")
+
+        # Excessive animation frame counts are rejected at acTL.
+        huge_acTL = make_png(
+            1, 1, 8, 0, [b"\x00"],
+            extras=[(b"acTL", struct.pack(">II", 50001, 0))])
+        huge_acTL_path = os.path.join(work, "apng-too-many-frames.png")
+        with open(huge_acTL_path, "wb") as handle:
+            handle.write(huge_acTL)
+        huge_acTL_result = run(
+            binary, ["-f", huge_acTL_path,
+                     os.path.join(work, "apng-too-many-frames-out.png")],
+            expect=1)
+        check("invalid APNG frame count" in huge_acTL_result.stderr,
+              "excessive APNG frame count is rejected")
 
         # Existing output needs -f.
         run(binary, ["-b", "4", rgb_path, multi_path], expect=1)

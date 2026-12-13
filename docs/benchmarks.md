@@ -15,17 +15,17 @@ are in [`benchmarks-dev.md`](benchmarks-dev.md).
 | --- | --- |
 | CPU | AMD Ryzen 5 5600, 6 cores / 12 threads, 32 MiB L3 |
 | Memory | 31 GiB |
-| OS | Arch Linux, kernel 7.3.7-zen1 |
+| OS | Arch Linux, kernel 7.3.8-zen1 |
 | Compiler | GCC 16.2.1 |
-| pibp | 0.3.0 |
+| pibp | 0.4.0 |
 | Compression | zlib-ng 2.3.3 |
-| Storage | tmpfs (`/tmp`) |
+| Storage | tmpfs |
 | Repetitions | five measured runs; best wall time |
 | Level | 6 unless stated otherwise |
 | Filter | auto (the default) |
 | Threads | `-p 0` (12 logical CPUs) unless stated otherwise |
 | Allocator | glibc malloc unless stated otherwise |
-| Date | 2026-12-11 |
+| Date | 2026-12-12 |
 
 The test images are two real-world files: a 4130x3024 RGB photograph
 (37.467 MB raw) and a 2374x1334 RGBA screenshot (12.668 MB raw), plus square
@@ -40,29 +40,29 @@ Ratio is raw bytes divided by output file size.
 
 | Configuration | Best ms | Median ms | MB/s | Output MB | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| -p 1 | 815.51 | 816.67 | 45.9 | 17.366 | 2.157 |
-| -p 2 | 514.02 | 520.91 | 72.9 | 17.366 | 2.157 |
-| -p 4 | 361.78 | 362.79 | 103.6 | 17.366 | 2.157 |
-| -p 6 | 306.83 | 309.17 | 122.1 | 17.366 | 2.157 |
-| -p 8 | 302.52 | 305.01 | 123.9 | 17.366 | 2.157 |
-| -p 10 | 290.29 | 290.52 | 129.1 | 17.366 | 2.157 |
-| -p 12 | 282.49 | 284.83 | 132.6 | 17.366 | 2.157 |
+| -p 1 | 653.54 | 667.82 | 57.3 | 17.366 | 2.157 |
+| -p 2 | 391.87 | 393.10 | 95.6 | 17.366 | 2.157 |
+| -p 4 | 249.02 | 252.62 | 150.5 | 17.366 | 2.157 |
+| -p 6 | 199.51 | 206.83 | 187.8 | 17.366 | 2.157 |
+| -p 8 | 195.92 | 196.48 | 191.2 | 17.366 | 2.157 |
+| -p 10 | 181.29 | 182.61 | 206.7 | 17.366 | 2.157 |
+| -p 12 | 185.42 | 190.90 | 202.1 | 17.366 | 2.157 |
 
 ### 2374x1334 RGBA, 12.668 MB raw
 
 | Configuration | Best ms | Median ms | MB/s | Output MB | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| -p 1 | 314.47 | 317.65 | 40.3 | 2.916 | 4.345 |
-| -p 2 | 191.35 | 193.49 | 66.2 | 2.916 | 4.345 |
-| -p 4 | 127.20 | 127.71 | 99.6 | 2.916 | 4.345 |
-| -p 6 | 101.79 | 102.57 | 124.5 | 2.916 | 4.345 |
-| -p 8 | 98.38 | 99.26 | 128.8 | 2.916 | 4.345 |
-| -p 10 | 93.41 | 93.93 | 135.6 | 2.916 | 4.345 |
-| -p 12 | 88.87 | 90.94 | 142.5 | 2.916 | 4.345 |
+| -p 1 | 264.13 | 265.80 | 48.0 | 2.916 | 4.345 |
+| -p 2 | 156.89 | 158.47 | 80.7 | 2.916 | 4.345 |
+| -p 4 | 95.82 | 98.90 | 132.2 | 2.916 | 4.345 |
+| -p 6 | 74.50 | 76.02 | 170.0 | 2.916 | 4.345 |
+| -p 8 | 70.38 | 70.63 | 180.0 | 2.916 | 4.345 |
+| -p 10 | 64.18 | 67.44 | 197.4 | 2.916 | 4.345 |
+| -p 12 | 64.48 | 65.48 | 196.5 | 2.916 | 4.345 |
 
 Scaling is sublinear because decoding, filter selection, and file I/O are partly
-sequential.  The 12-thread run is 2.9x faster than one thread on the large image
-and 3.5x on the medium image; most of the gain arrives by four to six threads.
+sequential.  The 12-thread run is 3.5x faster than one thread on the large image
+and 4.1x on the medium image; most of the gain arrives by four to six threads.
 
 ## Compared with other encoders
 
@@ -80,68 +80,69 @@ three.
 
 | Encoder | Level | Time | Compressed MB | Ratio |
 | --- | ---: | ---: | ---: | ---: |
-| zlib | 6 | 1.84 s | 20.293 | 1.846 |
-| zlib-ng | 6 | 552.5 ms | 20.363 | 1.840 |
-| libdeflate | 6 | 463.6 ms | 19.899 | 1.883 |
-| pibp, `-p 1` | 6 | 781.9 ms | 20.665 | 1.813 |
-| pibp, `-p 12` | 6 | 277.6 ms | 20.665 | 1.813 |
-| zlib | 9 | 4.39 s | 19.816 | 1.891 |
-| zlib-ng | 9 | 1.57 s | 19.360 | 1.935 |
-| libdeflate | 9 | 886.5 ms | 19.823 | 1.890 |
-| pibp, `-p 12` | 9 | 377.7 ms | 19.623 | 1.909 |
+| zlib | 6 | 1845.6 ms | 20.293 | 1.846 |
+| zlib-ng | 6 | 555.9 ms | 20.363 | 1.840 |
+| libdeflate | 6 | 458.9 ms | 19.899 | 1.883 |
+| pibp, `-p 1` | 6 | 624.4 ms | 20.665 | 1.813 |
+| pibp, `-p 12` | 6 | 191.1 ms | 20.665 | 1.813 |
+| zlib | 9 | 4433.8 ms | 19.816 | 1.891 |
+| zlib-ng | 9 | 1543.3 ms | 19.360 | 1.935 |
+| libdeflate | 9 | 872.6 ms | 19.823 | 1.890 |
+| pibp, `-p 12` | 9 | 322.4 ms | 19.623 | 1.909 |
 
-At level 6 the parallel encoder is about 1.7x faster than libdeflate, 2.0x
-faster than zlib-ng, and 6.6x faster than zlib, with output 3.8% larger than
-libdeflate and 1.5% larger than zlib-ng.  At level 9 it is about 2.3x faster
-than libdeflate and 4.1x faster than zlib-ng, and its ratio is within 1.4% of
+At level 6 the parallel encoder is about 2.4x faster than libdeflate, 2.9x
+faster than zlib-ng, and 9.7x faster than zlib, with output 3.9% larger than
+libdeflate and 1.5% larger than zlib-ng.  At level 9 it is about 2.7x faster
+than libdeflate and 4.8x faster than zlib-ng, and its ratio is within 1.4% of
 zlib-ng's single-stream result.
 
 ### 2374x1334 RGBA, 12.668 MB raw
 
 | Encoder | Level | Time | Compressed MB | Ratio |
 | --- | ---: | ---: | ---: | ---: |
-| zlib | 6 | 755.6 ms | 3.329 | 3.806 |
-| zlib-ng | 6 | 274.0 ms | 3.269 | 3.876 |
-| libdeflate | 6 | 153.6 ms | 3.358 | 3.773 |
-| pibp, `-p 1` | 6 | 336.6 ms | 3.338 | 3.795 |
-| pibp, `-p 12` | 6 | 89.3 ms | 3.338 | 3.795 |
-| zlib | 9 | 6.85 s | 3.126 | 4.053 |
-| zlib-ng | 9 | 2.02 s | 3.114 | 4.068 |
-| libdeflate | 9 | 1.20 s | 3.135 | 4.040 |
-| pibp, `-p 12` | 9 | 248.3 ms | 3.201 | 3.958 |
+| zlib | 6 | 754.8 ms | 3.329 | 3.806 |
+| zlib-ng | 6 | 277.3 ms | 3.269 | 3.876 |
+| libdeflate | 6 | 151.4 ms | 3.358 | 3.773 |
+| pibp, `-p 1` | 6 | 294.6 ms | 3.338 | 3.795 |
+| pibp, `-p 12` | 6 | 71.0 ms | 3.338 | 3.795 |
+| zlib | 9 | 6779.7 ms | 3.126 | 4.053 |
+| zlib-ng | 9 | 1986.5 ms | 3.114 | 4.068 |
+| libdeflate | 9 | 1196.7 ms | 3.135 | 4.040 |
+| pibp, `-p 12` | 9 | 278.2 ms | 3.201 | 3.958 |
 
 On the RGBA screenshot the sequential PNG decode is a larger fraction of the
-end-to-end time.  At level 6 the parallel encoder is still about 1.7x faster
-than libdeflate, 3.1x faster than zlib-ng, and 8.5x faster than zlib; its
+end-to-end time.  At level 6 the parallel encoder is still about 2.1x faster
+than libdeflate, 3.9x faster than zlib-ng, and 10.6x faster than zlib; its
 output is slightly smaller than libdeflate and 2.1% larger than zlib-ng.
 
 ## Compression level
 
 Level 9 improves ratio but costs more time, and the penalty depends on the
 image.  On the large photograph it produces an output 7.4% smaller than level 6
-for 1.4x the 12-thread time (2.3x at one thread).  On the screenshot the gain is
-3.3% for 3.0x the 12-thread time (6.0x at one thread).  Level 6 remains the
+for 1.8x the 12-thread time (2.6x at one thread).  On the screenshot the gain is
+3.3% for 4.0x the 12-thread time (7.0x at one thread).  Level 6 remains the
 default; level 9 is useful only when ratio matters more than encoding time.
 
 ## Auto filter search
 
-A real-world check used 80 PNG files copied from the home directory into tmpfs
-(1.41 GB of raw pixel data).  All 80 encoded and round-tripped through Pillow.
+A 500-file sample was drawn deterministically from a 4,314-file collection of
+local PNGs (33.5 GB raw), keeping files with at least 200 KiB of raw pixels.
+The sample totals 3.84 GB of raw pixel data.  All 500 encoded correctly.
 
-On the 74 images with at least 200 KiB of raw pixels, the default
-`--filter auto` improved output size over always using Sub:
+The default `--filter auto` improved output size over always using Sub:
 
-- median improvement: **8.4%**
-- mean improvement: 10.5%
-- best case: 1.45x smaller
-- 1 of 74 files was worse than Sub; worst case was 0.2% larger
+- median improvement: **10.6%**
+- mean improvement: 10.8%
+- best case: 1.68x smaller
+- 17 of 500 files were worse than Sub; worst case was 8.6% larger
 
-The selected strategies were None on 12 files, MinSum on 32, Up on 8, Paeth
-on 20, Sub on 1, and Average on 1.  The auto path was 7.0 ms slower than
-`--filter sub` per file at the median (11.7 ms mean, 35.8 ms worst).  Images
-below 64 KiB of filtered data skip the search and use Sub.  Detailed strategy
-counts, selection accuracy, opt-in strategies, and allocator measurements are in
-[`benchmarks-dev.md`](benchmarks-dev.md).
+The selected strategies were None on 158 files, MinSum on 173, Up on 54, Paeth
+on 76, Sub on 28, and Average on 11.  The search matched the best of the six
+fixed/heuristic strategies on 311 of the 500 files.  The auto path was 2.8 ms
+slower than `--filter sub` per file at the median (5.1 ms mean, 45.1 ms worst).
+Images below 64 KiB of filtered data skip the search and use Sub.  Detailed
+strategy counts, selection accuracy, opt-in strategies, and allocator
+measurements are in [`benchmarks-dev.md`](benchmarks-dev.md).
 
 ## Reproducing
 

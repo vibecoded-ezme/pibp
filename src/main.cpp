@@ -55,7 +55,8 @@ usage()
         "  -p N           Worker threads for encoding and decoding\n"
         "                 (0 = all logical CPUs, default)\n"
         "  -l N           Compression level 0..9 (default 6)\n"
-        "      --cutoff N Single-shot threshold in KiB (default: same as -b)\n"
+        "      --cutoff N Single-shot threshold in KiB (default: same as -b;\n"
+        "                 0 always uses the independent-chunk path)\n"
         "      --filter LIST Row filters in oxipng order 0-9, comma-separated:\n"
         "                     0 none, 1 sub, 2 up, 3 average, 4 paeth,\n"
         "                     5 minsum, 6 entropy, 7 bigrams, 8 bigent, 9 brute\n"
@@ -63,26 +64,29 @@ usage()
         "                     12 lz77, 13 lz77entropy\n"
         "                     Names and ranges such as 0-13 are accepted;\n"
         "                     all = 0-13, fast = 0,13, good = 0,8,9,13.\n"
-        "                     auto searches the six fast strategies.  Several\n"
-        "                     filters are all encoded and the smallest output\n"
-        "                     wins.\n"
+        "                     auto searches the six fast strategies.  With\n"
+        "                     --interlace it selects one per Adam7 pass.\n"
+        "                     Several filters are all encoded and the\n"
+        "                     smallest output wins.\n"
         "                 Default: auto\n"
         "  -o FILE        Output path (alternative to positional OUTPUT)\n"
         "  -f             Overwrite an existing output file\n"
         "  -v             Print chunk, decode, and size information\n"
+        "      --interlace Write an Adam7-interlaced PNG (testing aid; uses\n"
+        "                 one stream and omits piBP)\n"
         "      --keep-safe Preserve standard unsafe-to-copy color chunks\n"
         "                 (cHRM, gAMA, iCCP, sBIT, sRGB, cICP)\n"
         "  -h, --help     Show this help\n"
         "  -V, --version  Show the version\n"
         "\n"
-        "INPUT may be a PNG or APNG.  Adam7 interlaced images are de-interlaced;\n"
-        "interlaced APNG is not supported.  The pixel data is re-filtered and\n"
-        "recompressed; safe-to-copy ancillary chunks and APNG frames are\n"
-        "preserved.  Unsafe-to-copy chunks that pibp does not understand are\n"
-        "dropped unless --keep-safe preserves the standard color chunks above.\n"
-        "Images with more than one chunk carry a private piBP chunk describing\n"
-        "the chunk layout.  Input that already carries piBP is decoded chunk by\n"
-        "chunk using the same worker count as the encoder.\n",
+        "INPUT may be a PNG or APNG.  Adam7 interlaced images and APNG frames\n"
+        "are de-interlaced.  Pixel data is re-filtered and recompressed;\n"
+        "safe-to-copy ancillary chunks and APNG frame metadata are preserved.\n"
+        "Unsafe-to-copy chunks that pibp does not understand are dropped unless\n"
+        "--keep-safe preserves the standard color chunks above.  Images with\n"
+        "more than one chunk carry a private piBP chunk describing the chunk\n"
+        "layout.  Input that already carries piBP is decoded chunk by chunk\n"
+        "using the same worker count as the encoder.\n",
         stdout);
 }
 
@@ -345,6 +349,10 @@ parse_options(int argc, char** argv, CliOptions& options)
         }
         if (!endOfOptions && (arg == "-v" || arg == "--verbose")) {
             options.encode.verbose = true;
+            continue;
+        }
+        if (!endOfOptions && arg == "--interlace") {
+            options.encode.interlace = true;
             continue;
         }
         if (!endOfOptions && arg == "--keep-safe") {

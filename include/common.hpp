@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -22,12 +23,87 @@ constexpr uint32_t MAX_IMAGE_DIMENSION = 1000000U;
 constexpr uint64_t MAX_RAW_BYTES = 512ULL * 1024 * 1024;
 constexpr uint64_t MAX_FILTERED_BYTES = MAX_RAW_BYTES + 1024ULL * 1024;
 constexpr uint64_t MAX_COMPRESSED_BYTES = 512ULL * 1024 * 1024;
+constexpr uint64_t MAX_APNG_FRAME_BYTES = 256ULL * 1024 * 1024;
 constexpr uint64_t MAX_INPUT_BYTES = 1024ULL * 1024 * 1024;
-constexpr uint64_t MAX_ANCILLARY_BYTES = 256ULL * 1024 * 1024;
-constexpr uint64_t MAX_ANCILLARY_CHUNK = 64ULL * 1024 * 1024;
-constexpr size_t MAX_PNG_CHUNKS = 1000000;
-constexpr size_t MAX_PIBP_ENTRIES = 262144;
+constexpr uint64_t MAX_ANCILLARY_BYTES = 128ULL * 1024 * 1024;
+constexpr uint64_t MAX_ANCILLARY_CHUNK = 16ULL * 1024 * 1024;
+constexpr size_t MAX_PNG_CHUNKS = 100000;
+constexpr size_t MAX_PIBP_ENTRIES = 100000;
+constexpr uint32_t MAX_ANIMATION_FRAMES = 50000;
 constexpr size_t MAX_BLOCK_BYTES = 128U * 1024U * 1024U;
+// The encoder merges a trailing row group smaller than this into its
+// predecessor, so a decoder must accept a group this much larger than the
+// requested chunk size.
+constexpr size_t GROUP_MERGE_SLACK = 4096;
+
+// Number of samples per pixel for a PNG color type, or 0 when unsupported.
+inline uint8_t
+png_channels(uint8_t colorType)
+{
+    switch (colorType) {
+        case 0: return 1;  // grayscale
+        case 2: return 3;  // RGB
+        case 3: return 1;  // palette index
+        case 4: return 2;  // grayscale + alpha
+        case 6: return 4;  // RGBA
+        default: return 0;
+    }
+}
+
+inline bool
+png_valid_depth(uint8_t colorType, uint8_t bitDepth)
+{
+    switch (colorType) {
+        case 0: return bitDepth == 1 || bitDepth == 2 || bitDepth == 4
+                    || bitDepth == 8 || bitDepth == 16;
+        case 2: return bitDepth == 8 || bitDepth == 16;
+        case 3: return bitDepth == 1 || bitDepth == 2 || bitDepth == 4
+                    || bitDepth == 8;
+        case 4: return bitDepth == 8 || bitDepth == 16;
+        case 6: return bitDepth == 8 || bitDepth == 16;
+        default: return false;
+    }
+}
+
+// Geometry of one Adam7 pass.
+struct PassLayout
+{
+    uint32_t x0{ 0 };
+    uint32_t y0{ 0 };
+    uint32_t dx{ 1 };
+    uint32_t dy{ 1 };
+    uint32_t width{ 0 };
+    uint32_t height{ 0 };
+    size_t rowBytes{ 0 };
+};
+
+inline std::array<PassLayout, 7>
+adam7_layout(uint32_t width, uint32_t height, uint8_t bitDepth, uint8_t channels)
+{
+    static constexpr std::array<uint32_t, 7> X0{ 0, 4, 0, 2, 0, 1, 0 };
+    static constexpr std::array<uint32_t, 7> Y0{ 0, 0, 4, 0, 2, 0, 1 };
+    static constexpr std::array<uint32_t, 7> DX{ 8, 8, 4, 4, 2, 2, 1 };
+    static constexpr std::array<uint32_t, 7> DY{ 8, 8, 8, 4, 4, 2, 2 };
+    const uint64_t bitsPerPixel = static_cast<uint64_t>(channels) * bitDepth;
+
+    std::array<PassLayout, 7> passes{};
+    for (size_t i = 0; i < passes.size(); ++i) {
+        PassLayout& pass = passes[i];
+        pass.x0 = X0[i];
+        pass.y0 = Y0[i];
+        pass.dx = DX[i];
+        pass.dy = DY[i];
+        if (width > pass.x0) {
+            pass.width = (width - pass.x0 + pass.dx - 1) / pass.dx;
+        }
+        if (height > pass.y0) {
+            pass.height = (height - pass.y0 + pass.dy - 1) / pass.dy;
+        }
+        const uint64_t rowBits = static_cast<uint64_t>(pass.width) * bitsPerPixel;
+        pass.rowBytes = static_cast<size_t>((rowBits + 7U) / 8U);
+    }
+    return passes;
+}
 
 // Resolve a -p style thread count.  0 selects all logical CPUs.
 size_t thread_count(size_t requested);

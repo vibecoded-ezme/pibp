@@ -15,6 +15,23 @@ struct Chunk
     std::vector<uint8_t> data;
 };
 
+struct AnimationFrame
+{
+    uint32_t width{ 0 };
+    uint32_t height{ 0 };
+    uint32_t x{ 0 };
+    uint32_t y{ 0 };
+    uint16_t delayNum{ 0 };
+    uint16_t delayDen{ 0 };
+    uint8_t disposeOp{ 0 };
+    uint8_t blendOp{ 0 };
+    // True for the frame carried by the default image (IDAT).  Its pixels
+    // stay in Image::raw instead of being duplicated here.
+    bool defaultImage{ false };
+    // Unfiltered frame rectangle, rowBytes * height bytes.
+    std::vector<uint8_t> raw;
+};
+
 struct Image
 {
     uint32_t width{ 0 };
@@ -28,9 +45,14 @@ struct Image
     size_t rowBytes{ 0 };
     // True when an Adam7 input was converted to a non-interlaced raster.
     bool deinterlaced{ false };
-    // APNG animation control, if present.  Animation chunks are preserved.
+    // APNG animation control, if present.  Animation frames are decoded and
+    // re-encoded like the default image; their fcTL metadata is preserved.
     bool animated{ false };
     uint32_t animationFrames{ 0 };
+    uint32_t animationPlays{ 0 };
+    // Frames in acTL order.  The first entry is the default-image frame when
+    // its fcTL appears before IDAT.
+    std::vector<AnimationFrame> frames;
     // Unfiltered pixel rows, rowBytes * height bytes.
     std::vector<uint8_t> raw;
     // Ancillary chunks before the first IDAT and after the last IDAT.
@@ -82,6 +104,9 @@ struct EncodeOptions
     // Candidate strategies.  When more than one is given, each is encoded and
     // the smallest output wins.  FILTER_AUTO entries are resolved first.
     std::vector<int> filters;
+    // Emit an Adam7-interlaced PNG.  This is a testing aid: the output is a
+    // single stream without independent chunks or piBP metadata.
+    bool interlace{ false };
     bool verbose{ false };
 };
 

@@ -12,13 +12,20 @@ encoding; the exceptions are `tRNS` and the APNG animation chunks (`acTL`,
 retains the standard color chunks `cHRM`, `gAMA`, `iCCP`, `sBIT`, `sRGB`, and
 `cICP`: they describe the decoded samples, which pibp preserves exactly, so
 they remain valid after re-encoding.  Private unsafe chunks and `dSIG` are
-still dropped.  APNG chunks are preserved
-byte-for-byte; only the default image is re-encoded, so animation frames retain
-their original compressed data.
+still dropped.  APNG frames are decoded, unfiltered, and re-encoded with the
+same filter strategy as the default image; `acTL` play count, `fcTL` rectangle,
+delay, dispose, and blend metadata, and frame order are preserved.
+
+Non-piBP IDAT is inflated and unfiltered incrementally as the chunks are read;
+only a row block is held.  piBP input is buffered for parallel decoding and its
+IDAT/`piBP` buffers are released before APNG frames.  Streamed APNG frames are
+decoded as soon as their last `fdAT` chunk ends, so only one frame's compressed
+data is alive at a time.
 
 Adam7 interlaced input is de-interlaced into a progressive raster and written
-back as a non-interlaced image.  Interlaced APNG is rejected: de-interlacing the
-default image would make the animation frames inconsistent.
+back as a non-interlaced image.  Interlaced APNG frames are de-interlaced the
+same way.  `--interlace` instead writes Adam7 output for testing; that path uses
+one stream and omits `piBP`, and interlacing is applied per frame.
 
 Chunk types, ordering, PLTE/tRNS combinations, APNG sequence numbers and frame
 bounds, IDAT continuity, and trailing data after `IEND` are validated strictly.
@@ -99,7 +106,8 @@ de-interlaced output no longer matches the chunk layout.
 ## Resource limits
 
 Untrusted input is bounded so a malformed file cannot request an arbitrarily
-large allocation:
+large allocation.  Limits are per process and do not coordinate across
+concurrent runs:
 
 | Resource | Limit |
 | --- | ---: |
@@ -108,33 +116,52 @@ large allocation:
 | filtered scanline data | 512 MiB + 1 MiB filter bytes |
 | compressed IDAT data | 512 MiB |
 | input file | 1 GiB |
-| ancillary chunks | 256 MiB total, 64 MiB each |
-| PNG chunks | 1,000,000 |
-| `piBP` entries | 262,144 |
+| ancillary chunks | 128 MiB total, 16 MiB each |
+| PNG chunks | 100,000 |
+| `piBP` entries | 100,000 |
+| APNG frames | 50,000 |
+| one APNG frame | 256 MiB raw |
+| APNG default image plus frames | 512 MiB raw |
+| parallel piBP decode buffers | 128 MiB total |
+| encoder wave input | 128 MiB per wave |
 
 ## I/O and safety
 
+- The input is opened with `O_NOFOLLOW` on POSIX and the opened descriptor is
+  checked with `fstat`, so a path swap cannot redirect it through a symlink.
 - The input must be a regular file and is not followed through symlinks.
 - Output paths that are symlinks or non-regular files are refused.
 - The input file cannot be replaced by its own output.
 - Output is written to a unique same-directory file created with
-  `O_CREAT | O_EXCL`, then atomically renamed into place.
+  `O_CREAT | O_EXCL`, synced, then atomically renamed into place.  On Windows
+  the replacement uses `MoveFileExW` with replace and write-through flags.
+- The parent directory is synced on POSIX after a successful rename.
+- Temporary files are removed on handled failures.  A forced termination can
+  still leave a same-directory temporary file behind.
 - The writer streams IDAT data and never buffers the complete compressed image.
+- PNG CRCs and the zlib Adler-32 check detect corruption; they are not an
+  authenticity or tamper-detection mechanism.
 
 ## Compatibility
 
 - Output uses only standard PNG filter bytes 0–4 and one standard zlib stream.
 - `piBP` is ancillary and private; standard decoders ignore it.  Removing it
   leaves a fully valid PNG.
-- APNG frames are preserved; the default image is re-encoded.
+- APNG frames are decoded and re-encoded; frame metadata is preserved.
 - Experimental filter selectors still emit standard PNG filters; they only
   change how a row filter is chosen.
 - Palette and bit-depth reduction are not implemented, so the color type and
   bit depth are preserved.
+- Row unfiltering uses SSE2/AVX2 on x86-64 for 8-bit 3- and 4-byte pixels; the
+  scalar fallback covers other formats and non-x86 builds, with compile-time
+  specializations for 1-, 2-, 3-, and 4-byte pixels.  Both produce identical
+  output.
 
 ## Limitations
 
-- Interlaced input becomes progressive; interlaced APNG is rejected.
+- Interlaced input becomes progressive by default; `--interlace` writes Adam7
+  output for testing.  Interlaced APNG input is de-interlaced and interlaced
+  output re-interlaces every frame.
 - Palette and bit-depth reduction are not implemented.
 - Independent chunks break some long-range matches at chunk boundaries, and
   non-final chunks pay a sync flush.  Larger `-b` values reduce that cost.

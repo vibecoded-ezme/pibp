@@ -9,8 +9,10 @@ in parallel.
 - Parallel encoding with zlib-ng and independent IDAT chunks.
 - Standard zlib stream; any PNG decoder can read the output.
 - Parallel `piBP` decoding for files produced by `pibp`.
-- APNG animation chunks preserved byte-for-byte.
-- Adam7 input de-interlaced and written as a progressive image.
+- APNG default image and animation frames decoded and re-encoded losslessly;
+  `acTL` and `fcTL` metadata are preserved.
+- Adam7 input and APNG frames de-interlaced and written as a progressive image
+  by default; `--interlace` writes Adam7 output for testing.
 - Strict chunk, palette, APNG, and `piBP` validation.
 - Oxipng-compatible filter numbering, `all`, `fast`, `good`, and extras.
 - Bounded memory for untrusted input; atomic output replacement.
@@ -55,19 +57,23 @@ Options:
 -p N           Worker threads for encoding and decoding
                (0 = all logical CPUs, default)
 -l N           Compression level 0..9 (default 6)
-    --cutoff N Single-shot threshold in KiB (default: same as -b)
+    --cutoff N Single-shot threshold in KiB (default: same as -b;
+               0 always uses the independent-chunk path)
     --filter L Row filters in oxipng order, comma-separated:
                0 none, 1 sub, 2 up, 3 average, 4 paeth, 5 minsum,
                6 entropy, 7 bigrams, 8 bigent, 9 brute
                 Names and ranges such as 0-13 are accepted.
                 all = 0-13; fast = 0,13; good = 0,8,9,13.
-                auto is a pibp-only keyword.
+                auto is a pibp-only keyword; with --interlace it
+                selects a strategy per Adam7 pass.
                 pibp extras: 10 runlength, 11 conditionalentropy,
                 12 lz77, 13 lz77entropy
                Default: auto
 -o FILE        Output path (alternative to positional OUTPUT)
 -f             Overwrite an existing output file
 -v             Print chunk, decode, and size information
+    --interlace Write an Adam7-interlaced PNG (testing aid; one stream,
+               no piBP)
     --keep-safe Preserve standard unsafe-to-copy color chunks
                (cHRM, gAMA, iCCP, sBIT, sRGB, cICP)
 -h, --help     Show this help
@@ -96,8 +102,14 @@ are `tRNS` and the APNG chunks (`acTL`, `fcTL`, `fdAT`).  `--keep-safe` also
 retains the standard color chunks `cHRM`, `gAMA`, `iCCP`, `sBIT`, `sRGB`, and
 `cICP`, whose meaning does not depend on the compressed byte stream.  Other
 unsafe-to-copy chunks, including private chunks and `dSIG`, are still dropped.
-APNG frames are preserved.  The private `piBP` chunk is ancillary and ignored
-by other decoders; removing it leaves a valid PNG.
+APNG frame pixels are decoded with the default image and re-encoded; frame
+metadata and playback order are preserved.  The private `piBP` chunk is
+ancillary and ignored by other decoders; removing it leaves a valid PNG.
+
+`--interlace` writes Adam7 output for testing.  Interlaced data cannot be split
+into independent chunks, so that output uses one stream and omits `piBP`.
+Interlaced APNG input is de-interlaced frame by frame, and `--interlace`
+re-interlaces the default image and every frame.
 
 The input must be a regular file and is not followed through symlinks.  Output
 paths that are symlinks or non-regular files are refused, and `-f` will not

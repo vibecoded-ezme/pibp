@@ -107,12 +107,13 @@ cmake -S . -B build-musl -DCMAKE_TOOLCHAIN_FILE=cmake/musl-zig.cmake \
 cmake --build build-musl -j
 ```
 
-`make musl` enables mimalloc by default.  **On musl, mimalloc is highly
-recommended**: it removes most of musl's allocator overhead under the parallel
-encoder and decoder.  Measured on the 4130×3024 test image, it improved parallel
-`piBP` decoding by about 12%, end-to-end encoding by 8–17%, and small-image
-encoding by up to 50%, at a cost of roughly 7–38 MiB of additional peak RSS.
-Disable it with `make musl MUSL_MIMALLOC=0`.
+`make musl` enables mimalloc by default.  **On musl, mimalloc is still worth
+using**: it reduces musl's allocator overhead under the parallel encoder and
+decoder, though the gain is smaller than in earlier releases.  Measured on the
+4130×3024 test image, it improved parallel `piBP` decoding by about 14%,
+1024×1024 encoding by 10%, and large-image encoding by 2–5%; the smallest
+images were unchanged or slightly slower.  It costs up to roughly 29 MiB of
+additional peak RSS.  Disable it with `make musl MUSL_MIMALLOC=0`.
 
 ## Static musl with clang
 

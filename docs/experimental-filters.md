@@ -12,7 +12,9 @@ to `0-13` and includes all four.
 
 The remaining selectors documented below were implemented and benchmarked but
 did not make the cut.  They are no longer available in the CLI; their
-definitions and measurements are kept for reference.
+definitions and measurements are kept for reference.  The measurements in this
+document are historical (pibp 0.3.0); current numbers for the four shipped
+selectors are in [`benchmarks-dev.md`](benchmarks-dev.md).
 
 ## Names
 
@@ -111,7 +113,8 @@ tables below keep the rejected selectors for reference; rows for names that are
 not in the CLI are historical measurements.
 
 Setup: AMD Ryzen 5 5600 (6C/12T), 31 GiB, Arch Linux, GCC 16.2.1, zlib-ng
-2.3.3, pibp 0.3.0, tmpfs.  Command: `-b 128 -p 0 -l 6`, best of two runs.
+2.3.3, pibp 0.3.0 (historical), tmpfs.  Command: `-b 128 -p 0 -l 6`, best of
+two runs.
 Size is the actual output PNG size; "best existing" is, per image, the
 smallest output of the ten existing strategies (`none` through `brute`).
 CPU is user+sys time of the child process.
@@ -215,9 +218,11 @@ Percent above the per-image best existing strategy, summed per category.
 ## Conclusions
 
 - Most experimental selectors do not beat the per-image best existing strategy.
-  `lz77entropy` is the exception: it is 0.037% below the per-image oracle on
-  the 13-image suite and 0.237% above it on the 298-file sample, where it is
-  better than `brute` at lower CPU.
+  `lz77entropy` is the exception: in these 0.3.0 measurements it is 0.037%
+  below the per-image oracle on the 13-image suite and 0.237% above it on the
+  298-file sample, where it is better than `brute` at lower CPU.  Under 0.4.0
+  on the current 500-file sample, `brute` is closer to the oracle than
+  `lz77entropy`, which remains closest on the 13-image suite.
 - A second round of `lz77entropy` refinements (joint length/distance entropy,
   fixed and approximate dynamic Huffman costs, block entropy, match-length
   thresholds, cost-based acceptance, and a combined score) did not improve
