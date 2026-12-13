@@ -8,7 +8,7 @@ scaling, and comparison with other encoders are in
 
 The hardware and measurement setup are the same as in
 [`benchmarks.md#setup`](benchmarks.md#setup): an AMD Ryzen 5 5600, tmpfs
-storage, pibp 0.4.0, zlib-ng 2.3.3, five measured runs with the best wall time,
+storage, pibp 0.4.1, zlib-ng 2.3.3, five measured runs with the best wall time,
 level 6, `--filter auto`, and `-p 0` (12 logical CPUs) unless stated otherwise.
 The test images are the 4130x3024 RGB photograph and its square crops described
 in [`benchmarks.md`](benchmarks.md).
@@ -112,9 +112,11 @@ The sample is capped at 256 KiB, and the sample compression level is capped at
 6, 5, or 4 for images above 16 MiB or 64 MiB of filtered data.  A full six-way
 trial would be too expensive on large images.
 
-A 500-file sample was drawn deterministically from a 4,314-file collection of
-local PNGs (33.5 GB raw), keeping files with at least 200 KiB of raw pixels.
-The sample totals 3.84 GB of raw pixel data.  All 500 encoded correctly.
+A 500-file sample was drawn deterministically from a snapshot of a local PNG
+collection (4,314 files, 33.5 GB raw), keeping files with at least 200 KiB of
+raw pixels.  The sample totals 3.84 GB of raw pixel data.  The collection
+changes over time, so the measurements describe this fixed snapshot rather than
+a stable live corpus.  All 500 encoded correctly.
 
 Output sizes are deterministic; timings used the best of two runs for `auto`
 and `sub` and one run for the other strategies.  The selected strategies were:

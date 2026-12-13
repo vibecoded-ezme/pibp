@@ -17,7 +17,7 @@ are in [`benchmarks-dev.md`](benchmarks-dev.md).
 | Memory | 31 GiB |
 | OS | Arch Linux, kernel 7.3.8-zen1 |
 | Compiler | GCC 16.2.1 |
-| pibp | 0.4.0 |
+| pibp | 0.4.1 |
 | Compression | zlib-ng 2.3.3 |
 | Storage | tmpfs |
 | Repetitions | five measured runs; best wall time |
@@ -125,9 +125,11 @@ default; level 9 is useful only when ratio matters more than encoding time.
 
 ## Auto filter search
 
-A 500-file sample was drawn deterministically from a 4,314-file collection of
-local PNGs (33.5 GB raw), keeping files with at least 200 KiB of raw pixels.
-The sample totals 3.84 GB of raw pixel data.  All 500 encoded correctly.
+A 500-file sample was drawn deterministically from a snapshot of a local PNG
+collection (4,314 files, 33.5 GB raw), keeping files with at least 200 KiB of
+raw pixels.  The sample totals 3.84 GB of raw pixel data.  The collection
+changes over time, so the measurements describe this fixed snapshot rather than
+a stable live corpus.  All 500 encoded correctly.
 
 The default `--filter auto` improved output size over always using Sub:
 

@@ -37,6 +37,9 @@ namespace pibp
 namespace
 {
 constexpr size_t MAX_CHUNK = MAX_BLOCK_BYTES;
+// Split compressed APNG frame data so each fdAT chunk stays below the
+// ancillary chunk limits used by older readers.
+constexpr size_t MAX_FDAT_CHUNK = 8U * 1024U * 1024U;
 // Two compressed waves are kept in flight; bound their combined input size so
 // a very large -b does not allocate several images worth of buffers.
 constexpr size_t MAX_WAVE_BYTES = 128U * 1024U * 1024U;
@@ -1601,8 +1604,7 @@ void
 build_fdat(z_stream& zs,
            const std::vector<uint8_t>& filtered,
            int level,
-           uint32_t sequence,
-           std::vector<uint8_t>& fdat)
+           std::vector<uint8_t>& stream)
 {
     if (deflateReset(&zs) != Z_OK) {
         throw std::runtime_error("deflateReset failed");
@@ -1615,15 +1617,14 @@ build_fdat(z_stream& zs,
     const size_t needed =
         std::max<size_t>(static_cast<size_t>(bound) + 64U, 64U);
 
-    // fdAT payload: sequence, zlib header, deflate data, Adler-32.  Compress
-    // directly into the final buffer instead of making payload and fdat copies.
-    fdat.resize(6 + needed);
-    store_be32(fdat.data(), sequence);
-    fdat[4] = 0x78;
-    fdat[5] = zlib_header(level);
+    // fdAT payload: zlib header, deflate data, Adler-32.  Compress directly
+    // into the final buffer instead of making payload and stream copies.
+    stream.resize(2 + needed);
+    stream[0] = 0x78;
+    stream[1] = zlib_header(level);
     zs.next_in = const_cast<Bytef*>(filtered.data());
     zs.avail_in = static_cast<uInt>(filtered.size());
-    zs.next_out = fdat.data() + 6;
+    zs.next_out = stream.data() + 2;
     zs.avail_out = static_cast<uInt>(needed);
     for (;;) {
         const int result = deflate(&zs, Z_FINISH);
@@ -1634,20 +1635,36 @@ build_fdat(z_stream& zs,
             throw std::runtime_error("deflate failed");
         }
         if (zs.avail_out == 0) {
-            const size_t used = fdat.size() - zs.avail_out;
+            const size_t used = stream.size() - zs.avail_out;
             const size_t nextSize = used * 2U;
             if (nextSize > MAX_COMPRESSED_BYTES + 16U) {
                 throw std::runtime_error("compressed PNG chunk is too large");
             }
-            fdat.resize(nextSize);
-            zs.next_out = fdat.data() + used;
-            zs.avail_out = static_cast<uInt>(fdat.size() - used);
+            stream.resize(nextSize);
+            zs.next_out = stream.data() + used;
+            zs.avail_out = static_cast<uInt>(stream.size() - used);
         }
     }
-    fdat.resize(fdat.size() - zs.avail_out);
+    stream.resize(stream.size() - zs.avail_out);
     uint8_t trailer[4];
     store_be32(trailer, static_cast<uint32_t>(adler));
-    fdat.insert(fdat.end(), trailer, trailer + 4);
+    stream.insert(stream.end(), trailer, trailer + 4);
+}
+
+void
+write_fdat(FILE* out, const std::vector<uint8_t>& stream, uint32_t& sequence)
+{
+    std::vector<uint8_t> payload;
+    size_t offset = 0;
+    do {
+        const size_t count = std::min(MAX_FDAT_CHUNK,
+                                      stream.size() - offset);
+        payload.resize(4 + count);
+        store_be32(payload.data(), sequence++);
+        std::memcpy(payload.data() + 4, stream.data() + offset, count);
+        write_chunk(out, "fdAT", payload);
+        offset += count;
+    } while (offset < stream.size());
 }
 
 std::vector<uint8_t>
@@ -2784,8 +2801,8 @@ encode_candidate(const fs::path& path,
                                      filtered);
                     }
                     std::vector<uint8_t> fdat;
-                    build_fdat(frameZs, filtered, level, sequence++, fdat);
-                    write_chunk(out, "fdAT", fdat);
+                    build_fdat(frameZs, filtered, level, fdat);
+                    write_fdat(out, fdat, sequence);
                 }
             } catch (...) {
                 deflateEnd(&frameZs);

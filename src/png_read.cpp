@@ -1718,18 +1718,29 @@ read_png(const fs::path& path, const ReadOptions& options)
                 }
             }
         } else {
-            if (length > MAX_ANCILLARY_CHUNK) {
-                throw std::runtime_error("PNG chunk is too large");
-            }
-            if (ancillaryBytes + static_cast<uint64_t>(length)
-                > MAX_ANCILLARY_BYTES) {
-                throw std::runtime_error("PNG ancillary data is too large");
+            // fdAT carries compressed frame pixels, not ancillary metadata.
+            // The assembled frame is bounded by MAX_COMPRESSED_BYTES below,
+            // so the per-chunk and aggregate ancillary limits do not apply.
+            if (type_is(chunk.type, "fdAT")) {
+                if (static_cast<uint64_t>(length) > MAX_COMPRESSED_BYTES) {
+                    throw std::runtime_error(
+                        "APNG frame data is too large");
+                }
+            } else {
+                if (length > MAX_ANCILLARY_CHUNK) {
+                    throw std::runtime_error("PNG chunk is too large");
+                }
+                if (ancillaryBytes + static_cast<uint64_t>(length)
+                    > MAX_ANCILLARY_BYTES) {
+                    throw std::runtime_error(
+                        "PNG ancillary data is too large");
+                }
+                ancillaryBytes += length;
             }
             chunk.data.resize(length);
             if (length != 0) {
                 reader.read_exact(chunk.data.data(), length, "chunk data");
             }
-            ancillaryBytes += length;
             crc = crc32_bytes(crc, chunk.data.data(), chunk.data.size());
         }
 

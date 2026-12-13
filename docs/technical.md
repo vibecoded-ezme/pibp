@@ -116,7 +116,8 @@ concurrent runs:
 | filtered scanline data | 512 MiB + 1 MiB filter bytes |
 | compressed IDAT data | 512 MiB |
 | input file | 1 GiB |
-| ancillary chunks | 128 MiB total, 16 MiB each |
+| ancillary metadata (excluding `fdAT`) | 128 MiB total, 16 MiB each |
+| compressed APNG frame data | 512 MiB per frame |
 | PNG chunks | 100,000 |
 | `piBP` entries | 100,000 |
 | APNG frames | 50,000 |

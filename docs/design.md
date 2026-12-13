@@ -54,7 +54,10 @@ unfilter and Adam7 pass logic as the default image.  Frame pixels are kept in
 the IHDR sample format.  The writer re-filters and recompresses each frame with
 the selected filter strategy and emits a fresh `fcTL`/`fdAT` group in the
 original order and with the original rectangle, delay, dispose, and blend
-metadata.  The default-image frame still uses the re-encoded IDAT stream.
+metadata.  Compressed frame data is split across `fdAT` chunks of at most
+8 MiB, with consecutive sequence numbers, so large frames do not create a
+single oversized chunk.  The default-image frame still uses the re-encoded IDAT
+stream.
 Interlaced APNG input is de-interlaced frame by frame; `--interlace`
 re-interlaces the default image and each frame independently.
 

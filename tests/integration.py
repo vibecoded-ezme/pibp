@@ -7,6 +7,7 @@ the output when installed.
 """
 
 import os
+import random
 import shutil
 import struct
 import subprocess
@@ -1334,6 +1335,35 @@ def main():
             run(binary, ["-b", "4", "-p", "2", "-f", dst, again])
             check_apng(after, decode_apng(open(again, "rb").read()),
                        f"{name} piBP round trip")
+
+        # A frame whose compressed data exceeds the old 16 MiB ancillary
+        # chunk limit must round-trip.  The input splits its fdAT stream into
+        # two sub-16-MiB chunks; the writer must split its output as well.
+        big_w, big_h = 4096, 1024
+        rng = random.Random(1234)
+        big_frame = [rng.getrandbits(big_w * 32).to_bytes(big_w * 4, "little")
+                     for _ in range(big_h)]
+        big_apng = make_apng(big_w, big_h, 8, 6, [bytes(big_w * 4)] * big_h,
+                             [(big_frame, 0, 0, 10, 100)],
+                             default_in_animation=False, split_fdat=True)
+        big_src = os.path.join(work, "apng-big-fdat.png")
+        big_dst = os.path.join(work, "apng-big-fdat-out.png")
+        with open(big_src, "wb") as handle:
+            handle.write(big_apng)
+        run(binary, ["-b", "512", "-p", "2", "-f", big_src, big_dst])
+        big_chunks = parse_chunks(open(big_dst, "rb").read())
+        fdat_payloads = [payload for kind, payload in big_chunks
+                         if kind == b"fdAT"]
+        check(len(fdat_payloads) > 1,
+              "large APNG frame is split across fdAT chunks")
+        check(max(map(len, fdat_payloads)) <= 16 * 1024 * 1024,
+              "large APNG fdAT chunks fit the old ancillary limit")
+        stream = b"".join(payload[4:] for payload in fdat_payloads)
+        filtered = zlib.decompress(stream)
+        check(len(filtered) == big_h * (big_w * 4 + 1),
+              "large APNG frame stream is intact")
+        again = os.path.join(work, "apng-big-fdat-again.png")
+        run(binary, ["-b", "512", "-p", "2", "-f", big_dst, again])
 
         # Frame filtering follows the selected strategy.
         apng_ref = decode_apng(
