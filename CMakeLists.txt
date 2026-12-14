@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.17)
-project(pibp VERSION 0.4.1 LANGUAGES C CXX)
+project(pibp VERSION 0.5.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -14,6 +14,7 @@ option(PIBP_NATIVE "Compile with -march=native" OFF)
 option(PIBP_LTO "Enable interprocedural optimization" OFF)
 option(PIBP_SANITIZE "Enable AddressSanitizer/UBSan" OFF)
 option(PIBP_MIMALLOC "Use mimalloc as the process allocator" OFF)
+option(PIBP_FORCE_SCALAR "Disable SIMD row unfiltering" OFF)
 
 if(PIBP_MIMALLOC AND PIBP_SANITIZE)
   message(FATAL_ERROR "pibp: PIBP_MIMALLOC cannot be combined with sanitizers")
@@ -57,6 +58,18 @@ FetchContent_Declare(zlibng
   GIT_TAG 12731092979c6d07f42da27da673a9f6c7b13586)
 FetchContent_MakeAvailable(zlibng)
 
+# libdeflate handles complete raw DEFLATE streams and checksums.  It cannot
+# produce the sync-flushed fragments used by the independent-chunk encoder.
+set(LIBDEFLATE_BUILD_STATIC_LIB ON CACHE BOOL "" FORCE)
+set(LIBDEFLATE_BUILD_SHARED_LIB OFF CACHE BOOL "" FORCE)
+set(LIBDEFLATE_BUILD_GZIP OFF CACHE BOOL "" FORCE)
+set(LIBDEFLATE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(LIBDEFLATE_INSTALL OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(libdeflate
+  GIT_REPOSITORY https://github.com/ebiggers/libdeflate.git
+  GIT_TAG 92e6a0db9fa848d742f9eb286c92afc60f2c3dda)
+FetchContent_MakeAvailable(libdeflate)
+
 if(PIBP_MIMALLOC)
   set(MI_BUILD_SHARED OFF CACHE BOOL "" FORCE)
   set(MI_BUILD_STATIC ON CACHE BOOL "" FORCE)
@@ -88,6 +101,7 @@ configure_file(config/pibp_version.h.in
 add_executable(pibp
   src/main.cpp
   src/common.cpp
+  src/codec.cpp
   src/png_read.cpp
   src/png_write.cpp)
 
@@ -97,7 +111,8 @@ target_include_directories(pibp PRIVATE
 target_include_directories(pibp SYSTEM PRIVATE
   "${zlibng_BINARY_DIR}"
   "${zlibng_SOURCE_DIR}")
-target_link_libraries(pibp PRIVATE Threads::Threads zlibstatic)
+target_link_libraries(pibp PRIVATE Threads::Threads zlibstatic
+  libdeflate_static)
 if(PIBP_MIMALLOC)
   target_link_libraries(pibp PRIVATE mimalloc-static)
   target_include_directories(pibp SYSTEM PRIVATE "${mimalloc_SOURCE_DIR}/include")
@@ -106,6 +121,9 @@ if(UNIX AND NOT APPLE)
   target_link_libraries(pibp PRIVATE m)
 endif()
 target_compile_definitions(pibp PRIVATE PIBP_VERSION="${PROJECT_VERSION}")
+if(PIBP_FORCE_SCALAR)
+  target_compile_definitions(pibp PRIVATE PIBP_FORCE_SCALAR=1)
+endif()
 if(NOT WIN32)
   target_compile_definitions(pibp PRIVATE _FILE_OFFSET_BITS=64 _LARGEFILE_SOURCE)
 endif()

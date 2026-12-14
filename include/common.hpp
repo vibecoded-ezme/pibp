@@ -20,10 +20,15 @@ constexpr size_t MAX_THREADS = 64;
 // Hard limits for untrusted input.  They bound the memory used by the
 // decoder, encoder, and filter search.
 constexpr uint32_t MAX_IMAGE_DIMENSION = 1000000U;
+// PNG specifies that a chunk data field must not exceed 2^31 - 1 bytes.
+constexpr uint32_t MAX_PNG_CHUNK_BYTES = 0x7FFFFFFFU;
 constexpr uint64_t MAX_RAW_BYTES = 512ULL * 1024 * 1024;
 constexpr uint64_t MAX_FILTERED_BYTES = MAX_RAW_BYTES + 1024ULL * 1024;
 constexpr uint64_t MAX_COMPRESSED_BYTES = 512ULL * 1024 * 1024;
 constexpr uint64_t MAX_APNG_FRAME_BYTES = 256ULL * 1024 * 1024;
+// Total compressed bytes accepted across all APNG frames.  This is separate
+// from the per-frame compressed-data limit and from the raw-pixel budget.
+constexpr uint64_t MAX_APNG_COMPRESSED_BYTES = 512ULL * 1024 * 1024;
 constexpr uint64_t MAX_INPUT_BYTES = 1024ULL * 1024 * 1024;
 constexpr uint64_t MAX_ANCILLARY_BYTES = 128ULL * 1024 * 1024;
 constexpr uint64_t MAX_ANCILLARY_CHUNK = 16ULL * 1024 * 1024;
@@ -142,6 +147,11 @@ store_be64(uint8_t* p, uint64_t v)
 
 // PNG uses the standard CRC-32 polynomial, identical to zlib's crc32().
 uint32_t crc32_bytes(uint32_t crc, const void* data, size_t size);
+
+// Run the compression backends' one-time CPU/function dispatch on the calling
+// thread before worker threads start.  Their dispatch globals are not safe for
+// concurrent first use.
+void initialize_backends();
 
 void write_all(FILE* file, const void* data, size_t size);
 

@@ -39,6 +39,7 @@ struct CliOptions
     bool version{ false };
     bool cutoffSet{ false };
     bool keepSafe{ false };
+    bool palette{ true };
 };
 
 void
@@ -76,6 +77,9 @@ usage()
         "                 one stream and omits piBP)\n"
         "      --keep-safe Preserve standard unsafe-to-copy color chunks\n"
         "                 (cHRM, gAMA, iCCP, sBIT, sRGB, cICP)\n"
+        "      --no-palette Keep 8-bit truecolor images as truecolor instead\n"
+        "                 of converting images with 256 or fewer colors to\n"
+        "                 an indexed palette\n"
         "  -h, --help     Show this help\n"
         "  -V, --version  Show the version\n"
         "\n"
@@ -359,6 +363,10 @@ parse_options(int argc, char** argv, CliOptions& options)
             options.keepSafe = true;
             continue;
         }
+        if (!endOfOptions && arg == "--no-palette") {
+            options.palette = false;
+            continue;
+        }
         if (!endOfOptions && !arg.empty() && arg[0] == '-') {
             std::fprintf(stderr, "pibp: unknown option '%s'\n", arg.c_str());
             return false;
@@ -449,7 +457,19 @@ main(int argc, char** argv)
         }
         const pibp::ReadOptions readOptions{
             options.encode.threads, options.encode.verbose, options.keepSafe };
-        const pibp::Image image = pibp::read_png(options.input, readOptions);
+        pibp::Image image = pibp::read_png(options.input, readOptions);
+        if (options.palette && pibp::reduce_to_palette(image)
+            && options.encode.verbose) {
+            size_t entries = 0;
+            for (const pibp::Chunk& chunk : image.before) {
+                if (std::memcmp(chunk.type.data(), "PLTE", 4) == 0) {
+                    entries = chunk.data.size() / 3U;
+                    break;
+                }
+            }
+            std::fprintf(stderr, "palette: %zu entries, %u-bit indices\n",
+                         entries, static_cast<unsigned>(image.bitDepth));
+        }
         pibp::write_png(options.output, image, options.encode);
     } catch (const std::exception& exception) {
         std::fprintf(stderr, "pibp: %s\n", exception.what());

@@ -16,7 +16,7 @@
 #
 # Variables: V, O, JOBS, BUILD_TYPE, DESTDIR, PREFIX, TOOLCHAIN,
 #            CROSS_COMPILE, ZIG, CLANG, CLANGXX, MUSL_CROSS, MUSL_TRIPLE,
-#            STATIC, NATIVE, LTO, MIMALLOC, MUSL_MIMALLOC,
+#            STATIC, NATIVE, LTO, MIMALLOC, MUSL_MIMALLOC, FORCE_SCALAR,
 #            CMAKE_FLAGS_EXTRA.
 
 V ?= 0
@@ -52,6 +52,7 @@ NATIVE ?= 0
 LTO ?= 0
 MIMALLOC ?= 0
 MUSL_MIMALLOC ?= 1
+FORCE_SCALAR ?= 0
 
 ifneq ($(CROSS_COMPILE),)
 CC := $(CROSS_COMPILE)gcc
@@ -83,6 +84,11 @@ ifeq ($(MIMALLOC),1)
 CMAKE_FLAGS += -DPIBP_MIMALLOC=ON
 else
 CMAKE_FLAGS += -DPIBP_MIMALLOC=OFF
+endif
+ifeq ($(FORCE_SCALAR),1)
+CMAKE_FLAGS += -DPIBP_FORCE_SCALAR=ON
+else
+CMAKE_FLAGS += -DPIBP_FORCE_SCALAR=OFF
 endif
 
 .PHONY: all config configure install musl musl-clang install-musl install-musl-clang test clean distclean help
@@ -186,6 +192,7 @@ help:
 	@printf '  %-20s %s [%s]\n' 'LTO' 'Link-time optimization (1/0)' '$(LTO)'
 	@printf '  %-20s %s [%s]\n' 'MIMALLOC' 'Use mimalloc as the allocator (1/0)' '$(MIMALLOC)'
 	@printf '  %-20s %s [%s]\n' 'MUSL_MIMALLOC' 'mimalloc for the musl build (1/0)' '$(MUSL_MIMALLOC)'
+	@printf '  %-20s %s [%s]\n' 'FORCE_SCALAR' 'Disable SIMD row unfiltering (1/0)' '$(FORCE_SCALAR)'
 	@printf '  %-20s %s [%s]\n' 'CMAKE_FLAGS_EXTRA' 'Extra CMake arguments' '$(CMAKE_FLAGS_EXTRA)'
 	@echo ''
 	@echo 'Examples:'
@@ -193,6 +200,7 @@ help:
 	@echo '  make V=1 O=/tmp/pibp-build'
 	@echo '  make STATIC=1'
 	@echo '  make MIMALLOC=1'
+	@echo '  make FORCE_SCALAR=1'
 	@echo '  make musl'
 	@echo '  make musl MUSL_MIMALLOC=0'
 	@echo '  make musl-clang MUSL_CROSS=/path/to/x86_64-linux-musl-cross'

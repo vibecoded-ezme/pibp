@@ -1,10 +1,12 @@
 #include "common.hpp"
+#include "codec.hpp"
 
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <thread>
 
+#include <libdeflate.h>
 #include <zlib.h>
 
 namespace pibp
@@ -23,9 +25,33 @@ crc32_bytes(uint32_t crc, const void* data, size_t size)
     if (size == 0) {
         return crc;
     }
-    return static_cast<uint32_t>(crc32(static_cast<uLong>(crc),
-                                       static_cast<const Bytef*>(data),
-                                       static_cast<uInt>(size)));
+    return libdeflate_crc32(crc, data, size);
+}
+
+void
+initialize_backends()
+{
+    static const bool initialized = [] {
+        const uint8_t sample = 0;
+        (void)libdeflate_adler32(1, &sample, 1);
+        (void)libdeflate_crc32(0, &sample, 1);
+        {
+            RawDecompressor decompressor;
+            const uint8_t emptyStream[] = { 0x03, 0x00 };
+            uint8_t output = 0;
+            (void)decompressor.decompress(emptyStream, sizeof(emptyStream),
+                                          &output, 0);
+        }
+        // zlib-ng initializes its function table on the first deflate/inflate
+        // init call.  Do that once before workers can race on it.
+        z_stream stream{};
+        if (deflateInit2(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -15, 8,
+                         Z_DEFAULT_STRATEGY) == Z_OK) {
+            deflateEnd(&stream);
+        }
+        return true;
+    }();
+    (void)initialized;
 }
 
 void

@@ -87,7 +87,7 @@ can scan the chunk list, find `piBP`, and seek back to the IDAT data.
 
 - version 1, flags exactly `0x07`, zero reserved bytes, the expected zlib
   header/trailer sizes, and a chunk size within the supported range;
-- a chunk count between 2 and 262,144, matching the payload length;
+- a chunk count between 2 and 100,000, matching the payload length;
 - exactly one `piBP`, after IDAT and before `IEND`, with no other chunk after
   it;
 - IDAT alignment: each metadata entry corresponds to exactly one IDAT chunk,
@@ -117,7 +117,7 @@ concurrent runs:
 | compressed IDAT data | 512 MiB |
 | input file | 1 GiB |
 | ancillary metadata (excluding `fdAT`) | 128 MiB total, 16 MiB each |
-| compressed APNG frame data | 512 MiB per frame |
+| compressed APNG frame data | 512 MiB per frame, 512 MiB total |
 | PNG chunks | 100,000 |
 | `piBP` entries | 100,000 |
 | APNG frames | 50,000 |
@@ -125,6 +125,15 @@ concurrent runs:
 | APNG default image plus frames | 512 MiB raw |
 | parallel piBP decode buffers | 128 MiB total |
 | encoder wave input | 128 MiB per wave |
+
+Rows cannot be split across independent chunks.  A one-row group may therefore
+exceed the `-b` target and the 128 MiB block budget, up to the filtered scanline
+limit above; `piBP` validation accepts that one-row exemption.  Multi-row
+groups stay within the target plus the fixed merge margin.  Encoded chunk data
+is limited to PNG's 2^31-1 byte maximum, and the writer rejects compressed IDAT
+or APNG frame data that would exceed the reader's limits.  `piBP` stores
+compressed and uncompressed group sizes as 32-bit fields; the writer checks
+both bounds before emitting metadata.
 
 ## I/O and safety
 
@@ -136,7 +145,9 @@ concurrent runs:
 - Output is written to a unique same-directory file created with
   `O_CREAT | O_EXCL`, synced, then atomically renamed into place.  On Windows
   the replacement uses `MoveFileExW` with replace and write-through flags.
-- The parent directory is synced on POSIX after a successful rename.
+- The parent directory is synced on POSIX after a successful rename; Windows
+  relies on `MOVEFILE_WRITE_THROUGH` and does not separately sync the directory
+  entry.
 - Temporary files are removed on handled failures.  A forced termination can
   still leave a same-directory temporary file behind.
 - The writer streams IDAT data and never buffers the complete compressed image.
@@ -151,19 +162,32 @@ concurrent runs:
 - APNG frames are decoded and re-encoded; frame metadata is preserved.
 - Experimental filter selectors still emit standard PNG filters; they only
   change how a row filter is chosen.
-- Palette and bit-depth reduction are not implemented, so the color type and
-  bit depth are preserved.
-- Row unfiltering uses SSE2/AVX2 on x86-64 for 8-bit 3- and 4-byte pixels; the
-  scalar fallback covers other formats and non-x86 builds, with compile-time
-  specializations for 1-, 2-, 3-, and 4-byte pixels.  Both produce identical
-  output.
+- 8-bit truecolor images whose default image and APNG frames together use at
+  most 256 distinct RGBA colors are converted losslessly to indexed PNGs.  The
+  smallest palette bit depth that fits the color count is used, and
+  transparency becomes `tRNS` palette entries.  Images with more colors,
+  16-bit images, and existing indexed images keep their input format.
+  Quantization and general bit-depth reduction are not implemented.
+- Single-chunk/`--cutoff` encoding and APNG frame compression use libdeflate
+  raw DEFLATE; `piBP` chunks are decompressed with libdeflate and
+  CRC-32/Adler-32 use its checksum routines.  The independent chunk encoder and
+  streaming PNG decode use zlib-ng's streaming API.
+- Row unfiltering uses SSE2/AVX2 on x86-64 and NEON on little-endian AArch64
+  for 8-bit 3- and 4-byte pixels; the scalar fallback covers other formats and
+  architectures, with compile-time specializations for 1-, 2-, 3-, and 4-byte
+  pixels.  All paths produce identical output.  The `PIBP_FORCE_SCALAR`
+  build option (`make FORCE_SCALAR=1`) disables the SIMD paths.
+- libdeflate's decompressor and checksum CPU dispatch and zlib-ng's function
+  table are warmed on the main thread before worker threads start; their
+  dispatch globals are not safe for concurrent first use.
 
 ## Limitations
 
 - Interlaced input becomes progressive by default; `--interlace` writes Adam7
   output for testing.  Interlaced APNG input is de-interlaced and interlaced
   output re-interlaces every frame.
-- Palette and bit-depth reduction are not implemented.
+- Color reduction only maps an exact set of at most 256 RGBA colors; it does
+  not quantize a larger color set.
 - Independent chunks break some long-range matches at chunk boundaries, and
   non-final chunks pay a sync flush.  Larger `-b` values reduce that cost.
 - `piBP` is only useful to `pibp`; other tools treat it as an unknown ancillary

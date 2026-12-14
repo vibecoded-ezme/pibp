@@ -1,4 +1,5 @@
 #include "png.hpp"
+#include "codec.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -72,7 +73,7 @@ struct PibpEntry
 void
 write_chunk(FILE* out, const char type[4], const uint8_t* data, size_t size)
 {
-    if (size > std::numeric_limits<uint32_t>::max()) {
+    if (size > MAX_PNG_CHUNK_BYTES) {
         throw std::runtime_error("PNG chunk is too large");
     }
     uint8_t header[8];
@@ -1158,7 +1159,10 @@ make_groups(const Image& image, size_t chunkSize, size_t cutoff)
         }
         // A single row cannot be split across independent chunks.  Every
         // multi-row group stays under chunkSize, so only the one-row case may
-        // exceed MAX_CHUNK.
+        // exceed MAX_CHUNK, up to one raw row (bounded by MAX_FILTERED_BYTES).
+        if (bytes > MAX_FILTERED_BYTES) {
+            throw std::runtime_error("PNG row group is too large");
+        }
         if (bytes > MAX_CHUNK && count > 1) {
             throw std::runtime_error("PNG row group is too large");
         }
@@ -1568,6 +1572,358 @@ frame_row_bytes(const Image& image, const AnimationFrame& frame)
     return static_cast<size_t>((bits + 7U) / 8U);
 }
 
+struct PaletteEntry
+{
+    uint8_t r{ 0 };
+    uint8_t g{ 0 };
+    uint8_t b{ 0 };
+    uint8_t a{ 255 };
+};
+
+struct PaletteBuild
+{
+    // At most 256 entries fit in 512 open-addressed slots, so linear probing
+    // always finds an empty slot and stays cache-friendly.
+    static constexpr size_t TABLE_SIZE = 512;
+    static constexpr uint16_t EMPTY = 0xFFFF;
+
+    std::array<uint16_t, TABLE_SIZE> table{};
+    std::vector<uint32_t> keys;
+    std::vector<PaletteEntry> entries;
+
+    PaletteBuild()
+    {
+        table.fill(EMPTY);
+    }
+
+    static uint32_t key_of(uint8_t r, uint8_t g, uint8_t b, uint8_t a)
+    {
+        return (static_cast<uint32_t>(r) << 24U)
+            | (static_cast<uint32_t>(g) << 16U)
+            | (static_cast<uint32_t>(b) << 8U) | a;
+    }
+
+    static size_t hash(uint32_t key)
+    {
+        key ^= key >> 16U;
+        key *= 0x7FEB352DU;
+        key ^= key >> 15U;
+        key *= 0x846CA68BU;
+        key ^= key >> 16U;
+        return key & (TABLE_SIZE - 1U);
+    }
+
+    bool add(uint8_t r, uint8_t g, uint8_t b, uint8_t a)
+    {
+        const uint32_t key = key_of(r, g, b, a);
+        for (size_t pos = hash(key);; pos = (pos + 1U) & (TABLE_SIZE - 1U)) {
+            const uint16_t slot = table[pos];
+            if (slot == EMPTY) {
+                if (entries.size() >= 256) {
+                    return false;
+                }
+                const uint16_t index =
+                    static_cast<uint16_t>(entries.size());
+                table[pos] = index;
+                keys.push_back(key);
+                entries.push_back(PaletteEntry{ r, g, b, a });
+                return true;
+            }
+            if (keys[slot] == key) {
+                return true;
+            }
+        }
+    }
+
+    uint16_t lookup(uint8_t r, uint8_t g, uint8_t b, uint8_t a) const
+    {
+        const uint32_t key = key_of(r, g, b, a);
+        for (size_t pos = hash(key);; pos = (pos + 1U) & (TABLE_SIZE - 1U)) {
+            const uint16_t slot = table[pos];
+            if (slot == EMPTY) {
+                return EMPTY;
+            }
+            if (keys[slot] == key) {
+                return slot;
+            }
+        }
+    }
+};
+
+uint8_t
+palette_alpha(const uint8_t* pixel,
+              bool hasAlpha,
+              bool hasTransparent,
+              uint32_t transparentKey)
+{
+    if (hasAlpha) {
+        return pixel[3];
+    }
+    if (hasTransparent) {
+        const uint32_t key = (static_cast<uint32_t>(pixel[0]) << 16U)
+            | (static_cast<uint32_t>(pixel[1]) << 8U) | pixel[2];
+        return key == transparentKey ? 0 : 255;
+    }
+    return 255;
+}
+
+bool
+scan_palette_colors(PaletteBuild& build,
+                    const uint8_t* raw,
+                    size_t rowBytes,
+                    uint32_t width,
+                    uint32_t height,
+                    size_t pixelBytes,
+                    bool hasAlpha,
+                    bool hasTransparent,
+                    uint32_t transparentKey)
+{
+    for (uint32_t y = 0; y < height; ++y) {
+        const uint8_t* pixel = raw + static_cast<size_t>(y) * rowBytes;
+        for (uint32_t x = 0; x < width; ++x, pixel += pixelBytes) {
+            if (!build.add(pixel[0], pixel[1], pixel[2],
+                           palette_alpha(pixel, hasAlpha, hasTransparent,
+                                         transparentKey))) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void
+pack_palette_rows(const PaletteBuild& build,
+                  const uint8_t* raw,
+                  size_t rowBytes,
+                  uint32_t width,
+                  uint32_t height,
+                  size_t pixelBytes,
+                  bool hasAlpha,
+                  bool hasTransparent,
+                  uint32_t transparentKey,
+                  uint8_t bitDepth,
+                  std::vector<uint8_t>& packed)
+{
+    const size_t packedRowBytes =
+        static_cast<size_t>((static_cast<uint64_t>(width) * bitDepth + 7U) / 8U);
+    packed.assign(packedRowBytes * height, 0);
+    for (uint32_t y = 0; y < height; ++y) {
+        const uint8_t* pixel = raw + static_cast<size_t>(y) * rowBytes;
+        uint8_t* row = packed.data() + static_cast<size_t>(y) * packedRowBytes;
+        for (uint32_t x = 0; x < width; ++x, pixel += pixelBytes) {
+            const uint16_t value = build.lookup(
+                pixel[0], pixel[1], pixel[2],
+                palette_alpha(pixel, hasAlpha, hasTransparent,
+                              transparentKey));
+            if (bitDepth == 8) {
+                row[x] = static_cast<uint8_t>(value);
+            } else {
+                const size_t bit = static_cast<size_t>(x) * bitDepth;
+                const unsigned shift =
+                    8U - bitDepth - static_cast<unsigned>(bit % 8U);
+                row[bit / 8U] |= static_cast<uint8_t>(value << shift);
+            }
+        }
+    }
+}
+
+std::vector<uint8_t>
+build_trns(const std::vector<PaletteEntry>& entries)
+{
+    size_t last = 0;
+    bool found = false;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        if (entries[i].a != 255) {
+            last = i;
+            found = true;
+        }
+    }
+    if (!found) {
+        return {};
+    }
+    std::vector<uint8_t> data(last + 1, 255);
+    for (size_t i = 0; i <= last; ++i) {
+        data[i] = entries[i].a;
+    }
+    return data;
+}
+
+bool
+reduce_to_palette_impl(Image& image)
+{
+    if ((image.colorType != 2 && image.colorType != 6)
+        || image.bitDepth != 8
+        || (image.channels != 3 && image.channels != 4)) {
+        return false;
+    }
+    const size_t pixelBytes = image.channels;
+    const uint64_t rowBytes = static_cast<uint64_t>(image.width) * pixelBytes;
+    if (image.rowBytes != rowBytes
+        || image.raw.size() != rowBytes * image.height) {
+        return false;
+    }
+    for (const AnimationFrame& frame : image.frames) {
+        if (frame.defaultImage) {
+            continue;
+        }
+        const uint64_t frameBytes =
+            static_cast<uint64_t>(frame.width) * pixelBytes;
+        if (frame_row_bytes(image, frame) != frameBytes
+            || frame.raw.size() != frameBytes * frame.height) {
+            return false;
+        }
+    }
+    const bool hasAlpha = image.colorType == 6;
+    bool hasTransparent = false;
+    uint32_t transparentKey = 0;
+    if (!hasAlpha) {
+        for (const Chunk& chunk : image.before) {
+            if (std::memcmp(chunk.type.data(), "tRNS", 4) == 0
+                && chunk.data.size() == 6) {
+                const uint32_t red = (static_cast<uint32_t>(chunk.data[0])
+                                      << 8U)
+                    | chunk.data[1];
+                const uint32_t green = (static_cast<uint32_t>(chunk.data[2])
+                                        << 8U)
+                    | chunk.data[3];
+                const uint32_t blue = (static_cast<uint32_t>(chunk.data[4])
+                                       << 8U)
+                    | chunk.data[5];
+                transparentKey = (red << 16U) | (green << 8U) | blue;
+                hasTransparent = true;
+                break;
+            }
+        }
+    }
+
+    PaletteBuild build;
+    build.keys.reserve(256);
+    build.entries.reserve(256);
+    if (!scan_palette_colors(build, image.raw.data(), image.rowBytes,
+                             image.width, image.height, pixelBytes, hasAlpha,
+                             hasTransparent, transparentKey)) {
+        return false;
+    }
+    for (const AnimationFrame& frame : image.frames) {
+        if (frame.defaultImage) {
+            continue;
+        }
+        if (!scan_palette_colors(build, frame.raw.data(),
+                                 frame_row_bytes(image, frame), frame.width,
+                                 frame.height, pixelBytes, hasAlpha,
+                                 hasTransparent, transparentKey)) {
+            return false;
+        }
+    }
+    if (build.entries.empty()) {
+        return false;
+    }
+
+    uint8_t bitDepth = 1;
+    while (bitDepth < 8
+           && (static_cast<size_t>(1U) << bitDepth)
+               < build.entries.size()) {
+        bitDepth = static_cast<uint8_t>(bitDepth << 1U);
+    }
+
+    std::vector<uint8_t> palette(build.entries.size() * 3U);
+    for (size_t i = 0; i < build.entries.size(); ++i) {
+        palette[i * 3U] = build.entries[i].r;
+        palette[i * 3U + 1U] = build.entries[i].g;
+        palette[i * 3U + 2U] = build.entries[i].b;
+    }
+    std::vector<uint8_t> transparency = build_trns(build.entries);
+
+    std::vector<uint8_t> packedRaw;
+    pack_palette_rows(build, image.raw.data(), image.rowBytes, image.width,
+                      image.height, pixelBytes, hasAlpha, hasTransparent,
+                      transparentKey, bitDepth, packedRaw);
+    for (AnimationFrame& frame : image.frames) {
+        if (frame.defaultImage) {
+            continue;
+        }
+        std::vector<uint8_t> packedFrame;
+        pack_palette_rows(build, frame.raw.data(),
+                          frame_row_bytes(image, frame), frame.width,
+                          frame.height, pixelBytes, hasAlpha, hasTransparent,
+                          transparentKey, bitDepth, packedFrame);
+        frame.raw = std::move(packedFrame);
+    }
+
+    image.raw = std::move(packedRaw);
+    image.rowBytes = static_cast<size_t>(
+        (static_cast<uint64_t>(image.width) * bitDepth + 7U) / 8U);
+    image.bitDepth = bitDepth;
+    image.colorType = 3;
+    image.channels = 1;
+
+    // Standard color chunks must stay before PLTE.  Partition rather than
+    // putting PLTE first so --keep-safe output still follows PNG ordering.
+    auto precedes_plte = [](const Chunk& chunk) {
+        static constexpr std::array<std::array<char, 4>, 6> BEFORE{ {
+            { 'c', 'H', 'R', 'M' },
+            { 'g', 'A', 'M', 'A' },
+            { 'i', 'C', 'C', 'P' },
+            { 's', 'B', 'I', 'T' },
+            { 's', 'R', 'G', 'B' },
+            { 'c', 'I', 'C', 'P' },
+        } };
+        for (const std::array<char, 4>& type : BEFORE) {
+            if (std::memcmp(chunk.type.data(), type.data(), 4) == 0) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    std::vector<Chunk> prePlte;
+    std::vector<Chunk> postPlte;
+    prePlte.reserve(6);
+    postPlte.reserve(image.before.size());
+    for (Chunk& chunk : image.before) {
+        if (std::memcmp(chunk.type.data(), "PLTE", 4) == 0
+            || std::memcmp(chunk.type.data(), "tRNS", 4) == 0) {
+            continue;
+        }
+        if (std::memcmp(chunk.type.data(), "sBIT", 4) == 0) {
+            // Palette sBIT describes the three color samples.  Drop the
+            // alpha sample when converting RGBA, and discard malformed
+            // lengths rather than writing an invalid chunk.
+            if (chunk.data.size() == 4) {
+                chunk.data.resize(3);
+            } else if (chunk.data.size() != 3) {
+                continue;
+            }
+        }
+        if (precedes_plte(chunk)) {
+            prePlte.push_back(std::move(chunk));
+        } else {
+            postPlte.push_back(std::move(chunk));
+        }
+    }
+
+    std::vector<Chunk> before;
+    before.reserve(prePlte.size() + postPlte.size() + 2);
+    for (Chunk& chunk : prePlte) {
+        before.push_back(std::move(chunk));
+    }
+    Chunk plte;
+    plte.type = { 'P', 'L', 'T', 'E' };
+    plte.data = std::move(palette);
+    before.push_back(std::move(plte));
+    if (!transparency.empty()) {
+        Chunk trns;
+        trns.type = { 't', 'R', 'N', 'S' };
+        trns.data = std::move(transparency);
+        before.push_back(std::move(trns));
+    }
+    for (Chunk& chunk : postPlte) {
+        before.push_back(std::move(chunk));
+    }
+    image.before = std::move(before);
+    return true;
+}
+
 void
 filter_frame(const Image& image,
              const AnimationFrame& frame,
@@ -1601,53 +1957,23 @@ filter_frame(const Image& image,
 }
 
 void
-build_fdat(z_stream& zs,
+build_fdat(RawCompressor& compressor,
            const std::vector<uint8_t>& filtered,
            int level,
            std::vector<uint8_t>& stream)
 {
-    if (deflateReset(&zs) != Z_OK) {
-        throw std::runtime_error("deflateReset failed");
-    }
-    uLong adler = adler32(0L, Z_NULL, 0);
-    adler = adler32(adler, filtered.data(),
-                    static_cast<uInt>(filtered.size()));
+    const uint32_t adler =
+        adler32_bytes(0, filtered.data(), filtered.size());
 
-    const uLong bound = deflateBound(&zs, static_cast<uLong>(filtered.size()));
-    const size_t needed =
-        std::max<size_t>(static_cast<size_t>(bound) + 64U, 64U);
-
-    // fdAT payload: zlib header, deflate data, Adler-32.  Compress directly
-    // into the final buffer instead of making payload and stream copies.
-    stream.resize(2 + needed);
-    stream[0] = 0x78;
-    stream[1] = zlib_header(level);
-    zs.next_in = const_cast<Bytef*>(filtered.data());
-    zs.avail_in = static_cast<uInt>(filtered.size());
-    zs.next_out = stream.data() + 2;
-    zs.avail_out = static_cast<uInt>(needed);
-    for (;;) {
-        const int result = deflate(&zs, Z_FINISH);
-        if (result == Z_STREAM_END) {
-            break;
-        }
-        if (result == Z_STREAM_ERROR) {
-            throw std::runtime_error("deflate failed");
-        }
-        if (zs.avail_out == 0) {
-            const size_t used = stream.size() - zs.avail_out;
-            const size_t nextSize = used * 2U;
-            if (nextSize > MAX_COMPRESSED_BYTES + 16U) {
-                throw std::runtime_error("compressed PNG chunk is too large");
-            }
-            stream.resize(nextSize);
-            zs.next_out = stream.data() + used;
-            zs.avail_out = static_cast<uInt>(stream.size() - used);
-        }
-    }
-    stream.resize(stream.size() - zs.avail_out);
+    // fdAT payload: zlib header, deflate data, Adler-32.  The compressor
+    // appends to the stream, so the header and trailer are written directly
+    // into the final buffer.
+    stream.clear();
+    stream.push_back(0x78);
+    stream.push_back(zlib_header(level));
+    compressor.compress(filtered.data(), filtered.size(), stream);
     uint8_t trailer[4];
-    store_be32(trailer, static_cast<uint32_t>(adler));
+    store_be32(trailer, adler);
     stream.insert(stream.end(), trailer, trailer + 4);
 }
 
@@ -2178,9 +2504,7 @@ compress_group(const Image& image,
                CompressedGroup& result)
 {
     filter_group(image, group, filterMode, filtered, scratch, plan);
-    uLong adler = adler32(0L, Z_NULL, 0);
-    adler = adler32(adler, filtered.data(), static_cast<uInt>(filtered.size()));
-    result.adler = static_cast<uint32_t>(adler);
+    result.adler = adler32_bytes(0, filtered.data(), filtered.size());
     result.uncompressedSize = filtered.size();
     compress_one(zs, filtered, last, result.data);
 }
@@ -2633,7 +2957,7 @@ encode_candidate(const fs::path& path,
         }
 
         const uint8_t header = zlib_header(level);
-        uLong adler = adler32(0L, Z_NULL, 0);
+        uLong adler = static_cast<uLong>(adler32_bytes(0, nullptr, 0));
         uint64_t idatOffset = 0;
         uint64_t totalUncompressed = 0;
         std::vector<PibpEntry> pibp;
@@ -2644,6 +2968,11 @@ encode_candidate(const fs::path& path,
             adler = adler32_combine(adler, static_cast<uLong>(result.adler),
                                     static_cast<z_off_t>(result.uncompressedSize));
             totalUncompressed += result.uncompressedSize;
+            if (result.data.size() > std::numeric_limits<uint32_t>::max()
+                || result.uncompressedSize
+                    > std::numeric_limits<uint32_t>::max()) {
+                throw std::runtime_error("PNG row group is too large");
+            }
             payload.clear();
             payload.reserve(result.data.size() + 6);
             if (index == 0) {
@@ -2655,6 +2984,10 @@ encode_candidate(const fs::path& path,
                 uint8_t trailer[4];
                 store_be32(trailer, static_cast<uint32_t>(adler));
                 payload.insert(payload.end(), trailer, trailer + 4);
+            }
+            if (idatOffset > MAX_COMPRESSED_BYTES
+                || payload.size() > MAX_COMPRESSED_BYTES - idatOffset) {
+                throw std::runtime_error("compressed PNG data is too large");
             }
             const uint64_t deflateOffset = idatOffset + (index == 0 ? 2U : 0U);
             pibp.push_back(PibpEntry{ deflateOffset,
@@ -2697,7 +3030,7 @@ encode_candidate(const fs::path& path,
             std::vector<uint8_t> passFiltered;
             FilterScratch scratch;
             scratch.prepare(image.rowBytes + 1);
-            uLong singleAdler = adler32(0L, Z_NULL, 0);
+            uint32_t singleAdler = adler32_bytes(0, nullptr, 0);
             uint64_t interlacedBytes = 0;
             try {
                 for (size_t passIndex = 0; passIndex < passes.size();
@@ -2710,9 +3043,9 @@ encode_candidate(const fs::path& path,
                         image.raw.data(), image.rowBytes, image.bitDepth,
                         image.channels, pass, bpp, modes[passIndex], scratch,
                         passRaw, passFiltered);
-                    singleAdler = adler32(
+                    singleAdler = adler32_bytes(
                         singleAdler, passFiltered.data(),
-                        static_cast<uInt>(passFiltered.size()));
+                        passFiltered.size());
                     interlacedBytes += passFiltered.size();
                     --active;
                     compress_stream(
@@ -2731,29 +3064,29 @@ encode_candidate(const fs::path& path,
             payload.push_back(header);
             payload.insert(payload.end(), compressed.begin(), compressed.end());
             uint8_t trailer[4];
-            store_be32(trailer, static_cast<uint32_t>(singleAdler));
+            store_be32(trailer, singleAdler);
             payload.insert(payload.end(), trailer, trailer + 4);
+            if (payload.size() > MAX_COMPRESSED_BYTES) {
+                throw std::runtime_error("compressed PNG data is too large");
+            }
             write_chunk(out, "IDAT", payload);
             idatOffset = payload.size();
             totalUncompressed = interlacedBytes;
         } else if (totalGroups == 1) {
-            // Small images skip the thread pool entirely.
+            // Small images and --cutoff images skip the thread pool.  The
+            // whole filtered raster is available, so use the complete-stream
+            // compressor instead of zlib's sync-flush chunk API.
             CompressedGroup result;
             FilterScratch scratch;
             std::vector<uint8_t> filtered;
-            z_stream zs{};
-            if (deflateInit2(&zs, level, Z_DEFLATED, -15, 8,
-                             Z_DEFAULT_STRATEGY) != Z_OK) {
-                throw std::runtime_error("deflateInit2 failed");
-            }
-            try {
-                compress_group(image, groups[0], filterMode, true, zs, &scratch,
-                               plan, filtered, result);
-            } catch (...) {
-                deflateEnd(&zs);
-                throw;
-            }
-            deflateEnd(&zs);
+            filter_group(image, groups[0], filterMode, filtered, &scratch,
+                         plan);
+            result.adler =
+                adler32_bytes(0, filtered.data(), filtered.size());
+            result.uncompressedSize = filtered.size();
+            RawCompressor compressor(level);
+            compressor.compress(filtered.data(), filtered.size(),
+                                result.data);
             emit(0, result);
         } else {
             compress_groups(image, groups, level, filterMode, plan, threads,
@@ -2763,52 +3096,52 @@ encode_candidate(const fs::path& path,
         // Keep non-APNG trailing ancillary data in place.  Frames are written
         // before them so fcTL/fdAT stay grouped directly after IDAT.
         if (image.animated) {
-            // Reuse one deflate stream and filter scratch across every frame
-            // instead of reinitializing zlib and reallocating the heuristic
-            // tables per frame.
+            // Reuse one compressor and filter scratch across every frame
+            // instead of reallocating their tables per frame.  Every fdAT
+            // frame is a complete zlib stream, so this path can use the
+            // whole-buffer compressor.
             FilterScratch frameScratch;
-            z_stream frameZs{};
-            if (deflateInit2(&frameZs, level, Z_DEFLATED, -15, 8,
-                             Z_DEFAULT_STRATEGY) != Z_OK) {
-                throw std::runtime_error("deflateInit2 failed");
-            }
-            try {
-                for (const AnimationFrame& frame : image.frames) {
-                    if (frame.defaultImage) {
-                        continue;
-                    }
-                    const std::vector<uint8_t> fctl =
-                        build_fctl(frame, sequence++);
-                    write_chunk(out, "fcTL", fctl);
-                    std::vector<uint8_t> filtered;
-                    if (interlaced) {
-                        const size_t frameBytes = frame_row_bytes(image, frame);
-                        std::array<int, 7> modes{};
-                        if (filterMode == FILTER_AUTO) {
-                            modes = select_interlaced_modes_raster(
-                                frame.raw.data(), frame.width, frame.height,
-                                frameBytes, image.bitDepth, image.channels,
-                                level);
-                        } else {
-                            modes.fill(filterMode);
-                        }
-                        filter_raster_interlaced(
-                            frame.raw.data(), frame.width, frame.height,
-                            frameBytes, image.bitDepth, image.channels, modes,
-                            filtered);
-                    } else {
-                        filter_frame(image, frame, filterMode, frameScratch,
-                                     filtered);
-                    }
-                    std::vector<uint8_t> fdat;
-                    build_fdat(frameZs, filtered, level, fdat);
-                    write_fdat(out, fdat, sequence);
+            RawCompressor frameCompressor(level);
+            uint64_t fdatBytes = 0;
+            for (const AnimationFrame& frame : image.frames) {
+                if (frame.defaultImage) {
+                    continue;
                 }
-            } catch (...) {
-                deflateEnd(&frameZs);
-                throw;
+                const std::vector<uint8_t> fctl =
+                    build_fctl(frame, sequence++);
+                write_chunk(out, "fcTL", fctl);
+                std::vector<uint8_t> filtered;
+                if (interlaced) {
+                    const size_t frameBytes = frame_row_bytes(image, frame);
+                    std::array<int, 7> modes{};
+                    if (filterMode == FILTER_AUTO) {
+                        modes = select_interlaced_modes_raster(
+                            frame.raw.data(), frame.width, frame.height,
+                            frameBytes, image.bitDepth, image.channels,
+                            level);
+                    } else {
+                        modes.fill(filterMode);
+                    }
+                    filter_raster_interlaced(
+                        frame.raw.data(), frame.width, frame.height,
+                        frameBytes, image.bitDepth, image.channels, modes,
+                        filtered);
+                } else {
+                    filter_frame(image, frame, filterMode, frameScratch,
+                                 filtered);
+                }
+                std::vector<uint8_t> fdat;
+                build_fdat(frameCompressor, filtered, level, fdat);
+                if (fdat.size() > MAX_COMPRESSED_BYTES
+                    || fdatBytes > MAX_APNG_COMPRESSED_BYTES
+                    || fdat.size()
+                        > MAX_APNG_COMPRESSED_BYTES - fdatBytes) {
+                    throw std::runtime_error(
+                        "compressed APNG frame data is too large");
+                }
+                fdatBytes += fdat.size();
+                write_fdat(out, fdat, sequence);
             }
-            deflateEnd(&frameZs);
         }
         for (const Chunk& chunk : image.after) {
             write_chunk(out, chunk.type.data(), chunk.data);
@@ -2847,9 +3180,16 @@ encode_candidate(const fs::path& path,
 
 }  // namespace
 
+bool
+reduce_to_palette(Image& image)
+{
+    return reduce_to_palette_impl(image);
+}
+
 EncodeStats
 write_png(const fs::path& path, const Image& image, const EncodeOptions& options)
 {
+    initialize_backends();
     validate_image(image);
 
     std::vector<int> requested = options.filters;

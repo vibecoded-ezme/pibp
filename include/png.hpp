@@ -121,4 +121,10 @@ struct EncodeStats
 Image read_png(const fs::path& path, const ReadOptions& options = {});
 EncodeStats write_png(const fs::path& path, const Image& image, const EncodeOptions& options);
 
+// Convert an 8-bit truecolor image and its APNG frames to an indexed PNG when
+// the whole image uses at most 256 distinct RGBA colors.  The conversion is
+// lossless and uses the smallest palette bit depth that fits the color count.
+// Returns true when the image was converted.
+bool reduce_to_palette(Image& image);
+
 }  // namespace pibp

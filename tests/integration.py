@@ -271,6 +271,80 @@ def decode_png(data):
     }
 
 
+def unpack_samples(raw, width, height, depth):
+    """Return one sample per pixel for a single-channel image."""
+    if depth == 8:
+        return raw[:width * height]
+    row_bytes = (width * depth + 7) // 8
+    mask = (1 << depth) - 1
+    samples = bytearray(width * height)
+    for y in range(height):
+        row = raw[y * row_bytes:(y + 1) * row_bytes]
+        for x in range(width):
+            bit = x * depth
+            shift = 8 - depth - bit % 8
+            samples[y * width + x] = (row[bit // 8] >> shift) & mask
+    return bytes(samples)
+
+
+def rgba8(decoded, raw=None, width=None, height=None):
+    """Expand an 8-bit image (or palette or frame) to RGBA8 pixels."""
+    if raw is None:
+        raw = decoded["raw"]
+        width = decoded["width"]
+        height = decoded["height"]
+    depth = decoded["depth"]
+    color = decoded["color"]
+    chunks = decoded["chunks"]
+    if color == 6:
+        if depth != 8:
+            raise AssertionError("rgba8 helper needs 8-bit input")
+        return bytes(raw)
+    if color == 2:
+        if depth != 8:
+            raise AssertionError("rgba8 helper needs 8-bit input")
+        transparency = next((payload for kind, payload in chunks
+                             if kind == b"tRNS"), b"")
+        key = None
+        if len(transparency) == 6:
+            key = ((transparency[0] << 8) | transparency[1],
+                   (transparency[2] << 8) | transparency[3],
+                   (transparency[4] << 8) | transparency[5])
+        out = bytearray()
+        for i in range(0, len(raw), 3):
+            pixel = tuple(raw[i:i + 3])
+            out.extend(pixel)
+            out.append(0 if pixel == key else 255)
+        return bytes(out)
+    if color == 4:
+        if depth != 8:
+            raise AssertionError("rgba8 helper needs 8-bit input")
+        out = bytearray()
+        for i in range(0, len(raw), 2):
+            out.extend((raw[i], raw[i], raw[i], raw[i + 1]))
+        return bytes(out)
+    if color == 0:
+        samples = unpack_samples(raw, width, height, depth)
+        scale = 255 // ((1 << depth) - 1)
+        out = bytearray()
+        for value in samples:
+            value *= scale
+            out.extend((value, value, value, 255))
+        return bytes(out)
+    if color == 3:
+        palette = next(payload for kind, payload in chunks if kind == b"PLTE")
+        transparency = next((payload for kind, payload in chunks
+                             if kind == b"tRNS"), b"")
+        samples = unpack_samples(raw, width, height, depth)
+        out = bytearray()
+        for index in samples:
+            base = index * 3
+            out.extend(palette[base:base + 3])
+            out.append(transparency[index] if index < len(transparency) else 255)
+        return bytes(out)
+    raise AssertionError(f"unsupported color type {color}")
+
+
 def decode_apng(data):
     """Decode the default image and every animation frame."""
     base = decode_png(data)
@@ -514,6 +588,68 @@ def main():
                         extras=[(b"PLTE", palette[:(1 << 4) * 3])])
         with open(os.path.join(work, "pal4.png"), "wb") as handle:
             handle.write(pal4)
+
+        # Truecolor images with few enough colors to become palette images.
+        small_colors = ((20, 30, 40), (240, 10, 70), (5, 200, 120),
+                        (255, 255, 0), (90, 90, 90))
+        small_rows = []
+        for y in range(24):
+            row = bytearray()
+            for x in range(40):
+                row.extend(small_colors[(x // 3 + y) % len(small_colors)])
+            small_rows.append(bytes(row))
+        with open(os.path.join(work, "palette-rgb.png"), "wb") as handle:
+            handle.write(make_png(40, 24, 8, 2, small_rows))
+
+        alpha_colors = ((10, 20, 30, 0), (10, 20, 30, 255),
+                        (255, 0, 0, 128), (0, 255, 0, 255),
+                        (0, 0, 255, 64), (1, 2, 3, 255),
+                        (200, 100, 50, 255))
+        alpha_rows = []
+        for y in range(24):
+            row = bytearray()
+            for x in range(40):
+                row.extend(alpha_colors[(x + y) % len(alpha_colors)])
+            alpha_rows.append(bytes(row))
+        with open(os.path.join(work, "palette-rgba.png"), "wb") as handle:
+            handle.write(make_png(40, 24, 8, 6, alpha_rows))
+        with open(os.path.join(work, "palette-rgba-sbit.png"), "wb") as handle:
+            handle.write(make_png(
+                40, 24, 8, 6, alpha_rows,
+                extras=[(b"sBIT", bytes([8, 8, 8, 8]))]))
+
+        key_rows = [bytes((0, 255, 0, 255, 0, 0)) * 20 for _ in range(24)]
+        with open(os.path.join(work, "palette-trns.png"), "wb") as handle:
+            handle.write(make_png(
+                40, 24, 8, 2, key_rows,
+                extras=[(b"tRNS", struct.pack(">HHH", 255, 0, 0))]))
+
+        limit_rows = []
+        for y in range(4):
+            row = bytearray()
+            for i in range(256):
+                row.extend((i, (i * 3) & 0xFF, (i * 7) & 0xFF))
+            limit_rows.append(bytes(row))
+        with open(os.path.join(work, "palette-limit.png"), "wb") as handle:
+            handle.write(make_png(256, 4, 8, 2, limit_rows))
+
+        over_rows = []
+        for y in range(4):
+            row = bytearray()
+            for i in range(257):
+                row.extend((i & 0xFF, i >> 8, (i * 37) & 0xFF))
+            over_rows.append(bytes(row))
+        with open(os.path.join(work, "palette-over.png"), "wb") as handle:
+            handle.write(make_png(257, 4, 8, 2, over_rows))
+
+        # Palette reduction must consider the default image and every frame.
+        pal_apng_default = [bytes((255, 0, 0, 0, 255, 0)) * 20
+                            for _ in range(16)]
+        pal_apng_frame = ([bytes((0, 0, 255, 255, 0, 0)) * 8
+                           for _ in range(8)], 4, 4, 10, 100)
+        with open(os.path.join(work, "palette-apng.png"), "wb") as handle:
+            handle.write(make_apng(40, 16, 8, 2, pal_apng_default,
+                                   [pal_apng_frame]))
 
         # 8-bit grayscale+alpha.
         graya_rows = []
@@ -913,6 +1049,116 @@ def main():
         check(any(kind == b"tRNS" for kind, _ in palette_out["chunks"]),
               "tRNS chunk preserved")
 
+        # Truecolor images with at most 256 colors are converted losslessly to
+        # an indexed palette with the smallest bit depth that fits.
+        for name, expected_depth in (("palette-rgb", 4),
+                                     ("palette-rgba", 4),
+                                     ("palette-trns", 1),
+                                     ("palette-limit", 8)):
+            src = os.path.join(work, name + ".png")
+            dst = os.path.join(work, name + "-reduced.png")
+            result = run(binary, ["-b", "4", "-p", "2", "-v", "-f",
+                                  src, dst])
+            source = decode_png(open(src, "rb").read())
+            reduced = decode_png(open(dst, "rb").read())
+            check(reduced["color"] == 3, f"{name} becomes palette")
+            check(reduced["depth"] == expected_depth,
+                  f"{name} uses {expected_depth}-bit indices")
+            check(rgba8(reduced) == rgba8(source),
+                  f"{name} palette round trip")
+            check("palette:" in result.stderr,
+                  f"{name} reports palette reduction")
+            plte = [payload for kind, payload in reduced["chunks"]
+                    if kind == b"PLTE"]
+            check(len(plte) == 1 and len(plte[0]) % 3 == 0,
+                  f"{name} has one valid PLTE")
+
+            again = os.path.join(work, name + "-reduced-again.png")
+            run(binary, ["-b", "4", "-p", "2", "-f", dst, again])
+            check(open(dst, "rb").read() == open(again, "rb").read(),
+                  f"{name} palette output is stable")
+
+        # Transparent truecolor pixels become tRNS entries.
+        rgba_reduced = decode_png(
+            open(os.path.join(work, "palette-rgba-reduced.png"),
+                 "rb").read())
+        trns = [payload for kind, payload in rgba_reduced["chunks"]
+                if kind == b"tRNS"]
+        check(len(trns) == 1 and trns[0] == b"\x00\xff\x80\xff@",
+              "RGBA alpha values become palette tRNS")
+
+        # --no-palette keeps truecolor output, and more than 256 colors are
+        # left as truecolor even without the option.
+        no_palette = os.path.join(work, "palette-rgb-no-palette.png")
+        no_palette_result = run(binary, ["-b", "4", "--no-palette", "-f",
+                                         os.path.join(work,
+                                                      "palette-rgb.png"),
+                                         no_palette])
+        no_palette_data = decode_png(open(no_palette, "rb").read())
+        check(no_palette_data["color"] == 2,
+              "--no-palette keeps truecolor")
+        check("palette:" not in no_palette_result.stderr,
+              "--no-palette reports no reduction")
+        check(rgba8(no_palette_data) == rgba8(decode_png(
+            open(os.path.join(work, "palette-rgb.png"), "rb").read())),
+            "--no-palette round trip")
+        over = os.path.join(work, "palette-over-out.png")
+        run(binary, ["-b", "4", "-f", os.path.join(work, "palette-over.png"),
+                     over])
+        over_data = decode_png(open(over, "rb").read())
+        check(over_data["color"] == 2,
+              "257 colors stay truecolor")
+        check(not any(kind == b"PLTE" for kind, _ in over_data["chunks"]),
+              "257 colors do not get a palette")
+        check(rgba8(over_data) == rgba8(decode_png(
+            open(os.path.join(work, "palette-over.png"), "rb").read())),
+            "257-color round trip")
+        rgb16_out = decode_png(
+            open(os.path.join(work, "rgb16-out.png"), "rb").read())
+        check(rgb16_out["color"] == 2 and rgb16_out["depth"] == 16,
+              "16-bit truecolor stays truecolor")
+
+        # APNG frames share the default image's palette.
+        apng_pal_src = os.path.join(work, "palette-apng.png")
+        apng_pal_dst = os.path.join(work, "palette-apng-out.png")
+        run(binary, ["-b", "4", "-p", "2", "-f", apng_pal_src, apng_pal_dst])
+        apng_before = decode_apng(open(apng_pal_src, "rb").read())
+        apng_after = decode_apng(open(apng_pal_dst, "rb").read())
+        check(apng_after["default"]["color"] == 3,
+              "APNG default image becomes palette")
+        check(rgba8(apng_after["default"])
+              == rgba8(apng_before["default"]),
+              "APNG default image palette round trip")
+        for index, (old, new) in enumerate(zip(apng_before["frames"],
+                                               apng_after["frames"])):
+            check(rgba8(apng_after["default"], new["raw"], new["width"],
+                        new["height"])
+                  == rgba8(apng_before["default"], old["raw"], old["width"],
+                           old["height"]),
+                  f"APNG palette frame {index} round trip")
+
+        # --interlace must pack the new palette indices through Adam7 too.
+        pal_interlaced = os.path.join(work, "palette-rgb-adam7.png")
+        run(binary, ["-b", "4", "-p", "2", "-f", "--interlace",
+                     os.path.join(work, "palette-rgb.png"), pal_interlaced])
+        pal_interlaced_data = decode_png(open(pal_interlaced, "rb").read())
+        check(pal_interlaced_data["color"] == 3,
+              "interlaced palette output stays indexed")
+        check(rgba8(pal_interlaced_data) == rgba8(decode_png(
+            open(os.path.join(work, "palette-rgb.png"), "rb").read())),
+            "interlaced palette round trip")
+
+        # Palette sBIT has three samples; the RGBA alpha sample is dropped.
+        sbit_out = os.path.join(work, "palette-rgba-sbit-out.png")
+        run(binary, ["-b", "4", "--keep-safe", "-f",
+                     os.path.join(work, "palette-rgba-sbit.png"), sbit_out])
+        sbit_data = decode_png(open(sbit_out, "rb").read())
+        sbit_chunks = [payload for kind, payload in sbit_data["chunks"]
+                       if kind == b"sBIT"]
+        check(sbit_data["color"] == 3, "RGBA with sBIT becomes palette")
+        check(sbit_chunks == [bytes([8, 8, 8])],
+              "RGBA sBIT is reduced to three samples")
+
         # Every filter mode decodes to the same pixels.
         for mode in ("0", "1", "2", "3", "4", "adaptive", "entropy",
                      "bigrams", "bigent", "brute", "auto", "runlength",
@@ -925,7 +1171,8 @@ def main():
         # Wide rows take the unpacked bigram path on both sides of 64 KiB.
         for mode in ("bigrams", "bigent", "conditionalentropy"):
             dst = os.path.join(work, f"wide-{mode}.png")
-            run(binary, ["-b", "128", "-p", "1", "--filter", mode, "-f",
+            run(binary, ["-b", "128", "-p", "1", "--no-palette",
+                         "--filter", mode, "-f",
                          os.path.join(work, "wide.png"), dst])
             decoded = decode_png(open(dst, "rb").read())
             check(decoded["raw"] == wide_raw, f"wide filter {mode} round trip")
@@ -944,8 +1191,8 @@ def main():
         solid_outputs = []
         for threads in ("1", "4"):
             dst = os.path.join(work, f"solid-bigent-{threads}.png")
-            run(binary, ["-b", "8", "-p", threads, "--filter", "bigent",
-                         "-f", solid_path, dst])
+            run(binary, ["-b", "8", "-p", threads, "--no-palette",
+                         "--filter", "bigent", "-f", solid_path, dst])
             decoded = decode_png(open(dst, "rb").read())
             check(decoded["raw"] == solid_raw, "solid bigent round trip")
             solid_outputs.append(open(dst, "rb").read())
@@ -1120,8 +1367,8 @@ def main():
             standalone = {}
             for mode in ("7", "8", "11", "12", "13"):
                 dst = os.path.join(work, f"cross-{image_name}-{mode}.png")
-                run(binary, ["-b", "32", "-p", "2", "--filter", mode, "-f",
-                             image_path, dst])
+                run(binary, ["-b", "32", "-p", "2", "--no-palette",
+                             "--filter", mode, "-f", image_path, dst])
                 data = open(dst, "rb").read()
                 decoded = decode_png(data)
                 check(decoded["raw"] == expected_raw,
@@ -1145,8 +1392,8 @@ def main():
                 dst = os.path.join(
                     work, f"cross-{image_name}-{spec.replace(',', '-')}.png")
                 result = run(binary, ["-b", "32", "-p", "2", "-v",
-                                      "--filter", spec, "-f", image_path,
-                                      dst])
+                                      "--no-palette", "--filter", spec, "-f",
+                                      image_path, dst])
                 check(f"best of {len(members)}" in result.stderr,
                       f"cross {image_name} {spec} evaluates every candidate")
                 data = open(dst, "rb").read()

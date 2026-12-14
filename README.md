@@ -6,7 +6,9 @@ in independent chunks.  The output is an ordinary PNG; its own multi-chunk
 files also carry a private `piBP` chunk so a later run can decode those chunks
 in parallel.
 
-- Parallel encoding with zlib-ng and independent IDAT chunks.
+- Parallel encoding with independent IDAT chunks.
+- libdeflate for single-chunk encoding, APNG frames, `piBP` decoding, and
+  checksums.
 - Standard zlib stream; any PNG decoder can read the output.
 - Parallel `piBP` decoding for files produced by `pibp`.
 - APNG default image and animation frames decoded and re-encoded losslessly;
@@ -14,11 +16,15 @@ in parallel.
 - Adam7 input and APNG frames de-interlaced and written as a progressive image
   by default; `--interlace` writes Adam7 output for testing.
 - Strict chunk, palette, APNG, and `piBP` validation.
+- Lossless palette conversion when an 8-bit truecolor image uses 256 or fewer
+  colors.
 - Oxipng-compatible filter numbering, `all`, `fast`, `good`, and extras.
 - Bounded memory for untrusted input; atomic output replacement.
 
-Palette and bit-depth reduction are not implemented; the pixel format is
-preserved.
+Color reduction is limited to exact palette conversion: 8-bit truecolor images
+with at most 256 distinct RGBA colors become indexed PNGs using the smallest
+palette bit depth that fits.  Pixels are not quantized; run a tool such as
+`pngquant` first if you want to reduce a larger color set.
 
 ## Quick start
 
@@ -36,8 +42,9 @@ Install under `$HOME/.local`:
 make install PREFIX=$HOME/.local
 ```
 
-Static glibc, musl with Zig or clang, mimalloc, sanitizers, and cross-builds
-are covered in the [build guide](docs/build.md).
+Static glibc, musl with Zig or clang, mimalloc, sanitizers, cross-builds, and
+the libdeflate/zlib-ng compression backends are covered in the
+[build guide](docs/build.md).
 
 ## Usage
 
@@ -76,6 +83,9 @@ Options:
                no piBP)
     --keep-safe Preserve standard unsafe-to-copy color chunks
                (cHRM, gAMA, iCCP, sBIT, sRGB, cICP)
+    --no-palette Keep 8-bit truecolor images as truecolor instead of
+               converting images with 256 or fewer colors to an
+               indexed palette
 -h, --help     Show this help
 -V, --version  Show the version
 ```
@@ -103,7 +113,11 @@ retains the standard color chunks `cHRM`, `gAMA`, `iCCP`, `sBIT`, `sRGB`, and
 `cICP`, whose meaning does not depend on the compressed byte stream.  Other
 unsafe-to-copy chunks, including private chunks and `dSIG`, are still dropped.
 APNG frame pixels are decoded with the default image and re-encoded; frame
-metadata and playback order are preserved.  The private `piBP` chunk is
+metadata and playback order are preserved.  Palette conversion shares one
+palette across the default image and all frames, and transparent pixels are
+stored as `tRNS` entries.  Images with more than 256 colors, 16-bit images, and
+images that are already indexed keep their input format.  `--no-palette`
+disables the truecolor-to-palette conversion.  The private `piBP` chunk is
 ancillary and ignored by other decoders; removing it leaves a valid PNG.
 
 `--interlace` writes Adam7 output for testing.  Interlaced data cannot be split

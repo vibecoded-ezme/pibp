@@ -1,4 +1,5 @@
 #include "png.hpp"
+#include "codec.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -19,6 +20,13 @@
 #define PIBP_X86_SIMD 1
 #include <cpuid.h>
 #include <immintrin.h>
+#endif
+
+#if defined(__aarch64__) && !defined(__AARCH64EB__) \
+    && !defined(PIBP_FORCE_SCALAR) \
+    && (defined(__GNUC__) || defined(__clang__))
+#define PIBP_NEON 1
+#include <arm_neon.h>
 #endif
 
 #ifndef _WIN32
@@ -434,6 +442,217 @@ simd_level()
 }
 #endif  // PIBP_X86_SIMD
 
+#if defined(PIBP_NEON)
+// One pixel (3 or 4 bytes) at a time.  AArch64 always has Advanced SIMD, so
+// no runtime dispatch is needed.
+uint8x8_t
+unfilter_load4_neon(const void* p)
+{
+    uint32_t value = 0;
+    std::memcpy(&value, p, sizeof(value));
+    return vreinterpret_u8_u32(vdup_n_u32(value));
+}
+
+uint8x8_t
+unfilter_load3_neon(const void* p)
+{
+    uint32_t value = 0;
+    std::memcpy(&value, p, 3);
+    return vreinterpret_u8_u32(vdup_n_u32(value));
+}
+
+void
+unfilter_store3_neon(void* p, uint8x8_t value)
+{
+    const uint32_t packed =
+        vget_lane_u32(vreinterpret_u32_u8(value), 0);
+    std::memcpy(p, &packed, 3);
+}
+
+void
+unfilter_store4_neon(void* p, uint8x8_t value)
+{
+    const uint32_t packed =
+        vget_lane_u32(vreinterpret_u32_u8(value), 0);
+    std::memcpy(p, &packed, 4);
+}
+
+void
+unfilter_sub3_neon(uint8_t* dst, const uint8_t* src, size_t size)
+{
+    uint8x8_t previous = vdup_n_u8(0);
+    while (size >= 4) {
+        previous = vadd_u8(unfilter_load4_neon(src), previous);
+        unfilter_store3_neon(dst, previous);
+        src += 3;
+        dst += 3;
+        size -= 3;
+    }
+    if (size != 0) {
+        previous = vadd_u8(unfilter_load3_neon(src), previous);
+        unfilter_store3_neon(dst, previous);
+    }
+}
+
+void
+unfilter_sub4_neon(uint8_t* dst, const uint8_t* src, size_t size)
+{
+    uint8x8_t previous = vdup_n_u8(0);
+    while (size >= 4) {
+        previous = vadd_u8(unfilter_load4_neon(src), previous);
+        unfilter_store4_neon(dst, previous);
+        src += 4;
+        dst += 4;
+        size -= 4;
+    }
+}
+
+void
+unfilter_avg3_neon(uint8_t* dst,
+                   const uint8_t* src,
+                   const uint8_t* prev,
+                   size_t size)
+{
+    uint8x8_t previous = vdup_n_u8(0);
+    while (size >= 4) {
+        const uint8x8_t up = unfilter_load4_neon(prev);
+        const uint8x8_t row = unfilter_load4_neon(src);
+        previous = vadd_u8(row, vhadd_u8(previous, up));
+        unfilter_store3_neon(dst, previous);
+        src += 3;
+        dst += 3;
+        prev += 3;
+        size -= 3;
+    }
+    if (size != 0) {
+        const uint8x8_t up = unfilter_load3_neon(prev);
+        const uint8x8_t row = unfilter_load3_neon(src);
+        unfilter_store3_neon(dst, vadd_u8(row, vhadd_u8(previous, up)));
+    }
+}
+
+void
+unfilter_avg4_neon(uint8_t* dst,
+                   const uint8_t* src,
+                   const uint8_t* prev,
+                   size_t size)
+{
+    uint8x8_t previous = vdup_n_u8(0);
+    while (size >= 4) {
+        const uint8x8_t up = unfilter_load4_neon(prev);
+        const uint8x8_t row = unfilter_load4_neon(src);
+        previous = vadd_u8(row, vhadd_u8(previous, up));
+        unfilter_store4_neon(dst, previous);
+        src += 4;
+        dst += 4;
+        prev += 4;
+        size -= 4;
+    }
+}
+
+void
+unfilter_paeth3_neon(uint8_t* dst,
+                     const uint8_t* src,
+                     const uint8_t* prev,
+                     size_t size)
+{
+    const int16x8_t zero = vdupq_n_s16(0);
+    int16x8_t upLeft = zero;
+    int16x8_t up = zero;
+    int16x8_t left = zero;
+    int16x8_t row = zero;
+    auto step = [&](const uint8x8_t nextUp, const uint8x8_t nextRow) {
+        upLeft = up;
+        up = vreinterpretq_s16_u16(vmovl_u8(nextUp));
+        left = row;
+        const int16x8_t pa = vsubq_s16(up, upLeft);
+        const int16x8_t pb = vsubq_s16(left, upLeft);
+        const int16x8_t pc = vaddq_s16(pa, pb);
+        const int16x8_t absA = vabsq_s16(pa);
+        const int16x8_t absB = vabsq_s16(pb);
+        const int16x8_t absC = vabsq_s16(pc);
+        const int16x8_t smallest =
+            vminq_s16(absC, vminq_s16(absA, absB));
+        const uint16x8_t pickA = vceqq_s16(smallest, absA);
+        const uint16x8_t pickB = vceqq_s16(smallest, absB);
+        const int16x8_t nearest = vbslq_s16(
+            pickA, left, vbslq_s16(pickB, up, upLeft));
+        const uint8x8_t predictor =
+            vmovn_u16(vreinterpretq_u16_s16(nearest));
+        row = vreinterpretq_s16_u16(
+            vmovl_u8(vadd_u8(nextRow, predictor)));
+    };
+    while (size >= 4) {
+        step(unfilter_load4_neon(prev), unfilter_load4_neon(src));
+        unfilter_store3_neon(dst, vmovn_u16(vreinterpretq_u16_s16(row)));
+        src += 3;
+        dst += 3;
+        prev += 3;
+        size -= 3;
+    }
+    if (size != 0) {
+        step(unfilter_load3_neon(prev), unfilter_load3_neon(src));
+        unfilter_store3_neon(dst, vmovn_u16(vreinterpretq_u16_s16(row)));
+    }
+}
+
+void
+unfilter_paeth4_neon(uint8_t* dst,
+                     const uint8_t* src,
+                     const uint8_t* prev,
+                     size_t size)
+{
+    const int16x8_t zero = vdupq_n_s16(0);
+    int16x8_t upLeft = zero;
+    int16x8_t up = zero;
+    int16x8_t left = zero;
+    int16x8_t row = zero;
+    while (size >= 4) {
+        upLeft = up;
+        up = vreinterpretq_s16_u16(vmovl_u8(unfilter_load4_neon(prev)));
+        left = row;
+        const int16x8_t pa = vsubq_s16(up, upLeft);
+        const int16x8_t pb = vsubq_s16(left, upLeft);
+        const int16x8_t pc = vaddq_s16(pa, pb);
+        const int16x8_t absA = vabsq_s16(pa);
+        const int16x8_t absB = vabsq_s16(pb);
+        const int16x8_t absC = vabsq_s16(pc);
+        const int16x8_t smallest =
+            vminq_s16(absC, vminq_s16(absA, absB));
+        const uint16x8_t pickA = vceqq_s16(smallest, absA);
+        const uint16x8_t pickB = vceqq_s16(smallest, absB);
+        const int16x8_t nearest = vbslq_s16(
+            pickA, left, vbslq_s16(pickB, up, upLeft));
+        const uint8x8_t predictor =
+            vmovn_u16(vreinterpretq_u16_s16(nearest));
+        row = vreinterpretq_s16_u16(
+            vmovl_u8(vadd_u8(unfilter_load4_neon(src), predictor)));
+        unfilter_store4_neon(dst, vmovn_u16(vreinterpretq_u16_s16(row)));
+        src += 4;
+        dst += 4;
+        prev += 4;
+        size -= 4;
+    }
+}
+
+void
+unfilter_up_neon(uint8_t* dst,
+                 const uint8_t* src,
+                 const uint8_t* prev,
+                 size_t size)
+{
+    size_t x = 0;
+    for (; x + 16 <= size; x += 16) {
+        const uint8x16_t a = vld1q_u8(src + x);
+        const uint8x16_t b = vld1q_u8(prev + x);
+        vst1q_u8(dst + x, vaddq_u8(a, b));
+    }
+    for (; x < size; ++x) {
+        dst[x] = static_cast<uint8_t>(src[x] + prev[x]);
+    }
+}
+#endif  // PIBP_NEON
+
 template <size_t Bpp>
 void
 unfilter_scalar_row(uint8_t filter,
@@ -552,6 +771,42 @@ unfilter_row(uint8_t filter,
             unfilter_paeth3(dst, src, prev, rowBytes);
         } else {
             unfilter_paeth4(dst, src, prev, rowBytes);
+        }
+        return;
+    }
+#elif defined(PIBP_NEON)
+    const bool usePixelSimd = bpp == 3 || bpp == 4;
+    if (filter == 1 && usePixelSimd) {
+        if (bpp == 3) {
+            unfilter_sub3_neon(dst, src, rowBytes);
+        } else {
+            unfilter_sub4_neon(dst, src, rowBytes);
+        }
+        return;
+    }
+    if (filter == 2 && prev != nullptr) {
+        unfilter_up_neon(dst, src, prev, rowBytes);
+        return;
+    }
+    if (filter == 3 && prev != nullptr && usePixelSimd) {
+        if (bpp == 3) {
+            unfilter_avg3_neon(dst, src, prev, rowBytes);
+        } else {
+            unfilter_avg4_neon(dst, src, prev, rowBytes);
+        }
+        return;
+    }
+    if (filter == 4 && usePixelSimd) {
+        if (prev == nullptr) {
+            if (bpp == 3) {
+                unfilter_sub3_neon(dst, src, rowBytes);
+            } else {
+                unfilter_sub4_neon(dst, src, rowBytes);
+            }
+        } else if (bpp == 3) {
+            unfilter_paeth3_neon(dst, src, prev, rowBytes);
+        } else {
+            unfilter_paeth4_neon(dst, src, prev, rowBytes);
         }
         return;
     }
@@ -1130,60 +1385,25 @@ parse_pibp(const std::vector<uint8_t>& data, PibpInfo& info)
 }
 
 bool
-inflate_group(const uint8_t* input,
+inflate_group(RawDecompressor& decoder,
+              std::vector<uint8_t>& completed,
+              const uint8_t* input,
               size_t inputSize,
               uint8_t* output,
               size_t outputSize,
               bool last)
 {
-    z_stream zs{};
-    if (inflateInit2(&zs, -15) != Z_OK) {
-        return false;
+    if (!last) {
+        // Non-final chunks end with Z_SYNC_FLUSH.  Append an empty
+        // fixed-Huffman final block to complete the raw stream.
+        completed.resize(inputSize + 2);
+        std::memcpy(completed.data(), input, inputSize);
+        completed[inputSize] = 0x03;
+        completed[inputSize + 1] = 0x00;
+        input = completed.data();
+        inputSize += 2;
     }
-    zs.next_in = const_cast<Bytef*>(input);
-    zs.avail_in = static_cast<uInt>(inputSize);
-    zs.next_out = output;
-    zs.avail_out = static_cast<uInt>(outputSize);
-
-    uint8_t discard[256];
-    bool ok = false;
-    for (;;) {
-        const int result = inflate(&zs, last ? Z_FINISH : Z_NO_FLUSH);
-        if (zs.total_out > static_cast<uLong>(outputSize)) {
-            break;
-        }
-        if (result == Z_STREAM_END) {
-            ok = last && zs.total_out == static_cast<uLong>(outputSize);
-            break;
-        }
-        if (result != Z_OK) {
-            break;
-        }
-        if (!last && zs.avail_in == 0) {
-            // Non-final chunks end with Z_SYNC_FLUSH.  Append an empty
-            // fixed-Huffman final block to complete the raw stream.
-            static constexpr std::array<uint8_t, 2> FINAL_BLOCK{ 0x03, 0x00 };
-            zs.next_in = const_cast<Bytef*>(FINAL_BLOCK.data());
-            zs.avail_in = static_cast<uInt>(FINAL_BLOCK.size());
-            if (zs.avail_out == 0) {
-                zs.next_out = discard;
-                zs.avail_out = static_cast<uInt>(sizeof(discard));
-            }
-            const int tail = inflate(&zs, Z_FINISH);
-            ok = tail == Z_STREAM_END
-                && zs.total_out == static_cast<uLong>(outputSize);
-            break;
-        }
-        if (zs.avail_out == 0) {
-            // Let zlib consume any trailing end-of-block bits after the
-            // expected output has been produced.  A real overflow is caught
-            // by the total_out check.
-            zs.next_out = discard;
-            zs.avail_out = static_cast<uInt>(sizeof(discard));
-        }
-    }
-    inflateEnd(&zs);
-    return ok;
+    return decoder.decompress(input, inputSize, output, outputSize);
 }
 
 void
@@ -1227,9 +1447,10 @@ decode_frame_rectangle(const std::vector<uint8_t>& compressed,
 void
 decode_animation_frames(Image& image,
                         std::vector<std::vector<uint8_t>>& frameData,
-                        uint8_t interlace)
+                        uint8_t interlace,
+                        uint64_t& totalRaw)
 {
-    uint64_t totalRaw = image.raw.size();
+    // The caller seeds totalRaw with the default image's raw size.
     for (size_t i = 0; i < image.frames.size(); ++i) {
         AnimationFrame& frame = image.frames[i];
         if (frame.defaultImage) {
@@ -1381,42 +1602,43 @@ decode_chunked(const Image& image,
     std::exception_ptr error;
 
     auto worker = [&](size_t index) {
-        // One group-sized buffer per worker, reused across its groups, instead
-        // of a whole-image filtered buffer.
-        std::unique_ptr<uint8_t[]> buffer(new uint8_t[maxGroupSize]);
-        for (size_t i = index; i < groups.size() && !failed.load(); i += workers) {
-            const DecodeGroup& group = groups[i];
-            if (!inflate_group(compressed.data() + group.compressedOffset,
-                               group.compressedSize,
-                               buffer.get(),
-                               group.uncompressedSize,
-                               i + 1 == groups.size())) {
-                failed.store(true);
-                return;
-            }
-            // Every chunk after the first must start with None or Sub so it
-            // does not depend on the previous chunk's last row.
-            if (i != 0 && buffer[0] > 1U) {
-                failed.store(true);
-                return;
-            }
-            uLong adler = adler32(0L, Z_NULL, 0);
-            adler = adler32(adler, buffer.get(),
-                            static_cast<uInt>(group.uncompressedSize));
-            adlers[i] = static_cast<uint32_t>(adler);
-            try {
+        try {
+            // One group-sized buffer and one inflate state per worker,
+            // reused across its groups, instead of a whole-image filtered
+            // buffer.
+            RawDecompressor decoder;
+            std::vector<uint8_t> completed;
+            std::unique_ptr<uint8_t[]> buffer(new uint8_t[maxGroupSize]);
+            for (size_t i = index; i < groups.size() && !failed.load();
+                 i += workers) {
+                const DecodeGroup& group = groups[i];
+                if (!inflate_group(
+                        decoder, completed,
+                        compressed.data() + group.compressedOffset,
+                        group.compressedSize, buffer.get(),
+                        group.uncompressedSize, i + 1 == groups.size())) {
+                    failed.store(true);
+                    return;
+                }
+                // Every chunk after the first must start with None or Sub so
+                // it does not depend on the previous chunk's last row.
+                if (i != 0 && buffer[0] > 1U) {
+                    failed.store(true);
+                    return;
+                }
+                adlers[i] = adler32_bytes(0, buffer.get(),
+                                          group.uncompressedSize);
                 unfilter(buffer.get(), image.rowBytes,
                          group.rows, bytesPerPixel,
                          raw.data() + static_cast<size_t>(group.startRow)
                              * image.rowBytes);
-            } catch (...) {
-                std::lock_guard<std::mutex> lock(errorMutex);
-                if (!error) {
-                    error = std::current_exception();
-                }
-                failed.store(true);
-                return;
             }
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(errorMutex);
+            if (!error) {
+                error = std::current_exception();
+            }
+            failed.store(true);
         }
     };
 
@@ -1446,7 +1668,7 @@ decode_chunked(const Image& image,
         return false;
     }
 
-    uLong adler = adler32(0L, Z_NULL, 0);
+    uLong adler = static_cast<uLong>(adler32_bytes(0, nullptr, 0));
     for (size_t i = 0; i < groups.size(); ++i) {
         adler = adler32_combine(adler, static_cast<uLong>(adlers[i]),
                                 static_cast<z_off_t>(groups[i].uncompressedSize));
@@ -1554,6 +1776,9 @@ struct FileReader
         while (left >= 12) {
             uint8_t header[8];
             if (std::fread(header, 1, sizeof(header), file) != sizeof(header)) {
+                if (std::ferror(file)) {
+                    throw std::runtime_error("cannot read input");
+                }
                 break;
             }
             left -= sizeof(header);
@@ -1566,7 +1791,7 @@ struct FileReader
                 break;
             }
             if (std::fseek(file, static_cast<long>(length) + 4, SEEK_CUR) != 0) {
-                break;
+                throw std::runtime_error("cannot seek input");
             }
             left -= static_cast<uint64_t>(length) + 4U;
         }
@@ -1596,6 +1821,7 @@ struct FileReader
 Image
 read_png(const fs::path& path, const ReadOptions& options)
 {
+    initialize_backends();
     FileReader reader(path);
     std::array<uint8_t, 8> signature{};
     reader.read_exact(signature.data(), signature.size(), "signature");
@@ -1635,6 +1861,7 @@ read_png(const fs::path& path, const ReadOptions& options)
     std::unique_ptr<RowInflate> streamDecoder;
     uint64_t idatBytes = 0;
     uint64_t animationRawBytes = 0;
+    uint64_t animationCompressedBytes = 0;
 
     auto decode_pending_frame = [&](size_t index) {
         AnimationFrame& frame = image.frames[index];
@@ -1663,6 +1890,9 @@ read_png(const fs::path& path, const ReadOptions& options)
         std::array<uint8_t, 8> header{};
         reader.read_exact(header.data(), header.size(), "chunk header");
         const uint32_t length = load_be32(header.data());
+        if (length > MAX_PNG_CHUNK_BYTES) {
+            throw std::runtime_error("PNG chunk is too large");
+        }
         Chunk chunk;
         std::memcpy(chunk.type.data(), header.data() + 4, 4);
         if (!valid_chunk_type(chunk.type)) {
@@ -1725,6 +1955,13 @@ read_png(const fs::path& path, const ReadOptions& options)
                 if (static_cast<uint64_t>(length) > MAX_COMPRESSED_BYTES) {
                     throw std::runtime_error(
                         "APNG frame data is too large");
+                }
+                const uint64_t payload =
+                    length >= 4 ? static_cast<uint64_t>(length) - 4U : 0U;
+                if (animationCompressedBytes + payload
+                    > MAX_APNG_COMPRESSED_BYTES) {
+                    throw std::runtime_error(
+                        "APNG compressed data is too large");
                 }
             } else {
                 if (length > MAX_ANCILLARY_CHUNK) {
@@ -1967,12 +2204,18 @@ read_png(const fs::path& path, const ReadOptions& options)
             }
             afterIdat = true;
             std::vector<uint8_t>& target = frameData[currentFrame];
-            const size_t payload = chunk.data.size() - 4;
+            const uint64_t payload =
+                static_cast<uint64_t>(chunk.data.size()) - 4U;
             if (target.size() + payload > MAX_COMPRESSED_BYTES) {
                 throw std::runtime_error("APNG frame data is too large");
             }
+            if (animationCompressedBytes + payload
+                > MAX_APNG_COMPRESSED_BYTES) {
+                throw std::runtime_error("APNG compressed data is too large");
+            }
             target.insert(target.end(), chunk.data.begin() + 4,
                           chunk.data.end());
+            animationCompressedBytes += payload;
             currentFrameHasData = true;
         } else if (type_is(chunk.type, "IEND")) {
             if (!sawIdat) {
@@ -2063,6 +2306,7 @@ read_png(const fs::path& path, const ReadOptions& options)
             throw std::runtime_error("invalid or corrupt piBP metadata");
         }
         image.raw = std::move(decoded);
+        animationRawBytes = image.raw.size();
         // The IDAT stream and its metadata are no longer needed once the
         // default image is decoded; release them before decoding APNG frames.
         compressed.clear();
@@ -2072,7 +2316,8 @@ read_png(const fs::path& path, const ReadOptions& options)
         pibpData.clear();
         pibpData.shrink_to_fit();
         if (image.animated) {
-            decode_animation_frames(image, frameData, frameInterlace);
+            decode_animation_frames(image, frameData, frameInterlace,
+                                    animationRawBytes);
             frameData.clear();
             frameData.shrink_to_fit();
         }
@@ -2145,7 +2390,9 @@ read_png(const fs::path& path, const ReadOptions& options)
                  bytesPerPixel, image.raw.data());
     }
     if (image.animated) {
-        decode_animation_frames(image, frameData, frameInterlace);
+        animationRawBytes = image.raw.size();
+        decode_animation_frames(image, frameData, frameInterlace,
+                                animationRawBytes);
         frameData.clear();
         frameData.shrink_to_fit();
     }

@@ -15,12 +15,18 @@ standard zlib stream.
   (`cHRM`, `gAMA`, `iCCP`, `sBIT`, `sRGB`, `cICP`) whose meaning does not depend
   on the compressed byte stream.  A valid `piBP` chunk selects the parallel
   decoder.
+- **Palette reducer** (`src/png_write.cpp`): converts 8-bit truecolor images
+  with at most 256 exact RGBA colors to indexed PNGs, sharing one palette
+  across the default image and APNG frames.
 - **Chunk planner** (`src/png_write.cpp`): groups scanlines into independent
   blocks of roughly `-b` bytes of filtered data.
 - **Filter selector** (`src/png_write.cpp`): chooses one row filter per row, or
   searches strategies for the whole image.
-- **Compressor**: zlib-ng raw DEFLATE per chunk.  A persistent worker pool
-  compresses chunks in order-independent waves.
+- **Compressor**: zlib-ng raw DEFLATE per independent chunk.  A persistent
+  worker pool compresses chunks in order-independent waves.  Complete raw
+  DEFLATE streams (single-chunk and `--cutoff` encoding plus APNG frames) use
+  libdeflate, which also decompresses `piBP` chunks and computes
+  CRC-32/Adler-32 checksums.
 - **Writer**: streams IDAT chunks as they complete, then writes re-encoded
   `fcTL`/`fdAT` frame groups, the private `piBP` layout chunk, and `IEND`.
 - **piBP decoder**: inflates, unfilters, and Adler-32-combines each chunk in
@@ -169,10 +175,13 @@ per-byte overhead:
 - On x86-64, SSE2 code processes 8-bit 3- and 4-byte pixels one pixel at a
   time for Sub, Average, and Paeth, and 16 bytes at a time for Up.
 - AVX2 is detected with CPUID and `XGETBV` and widens Up to 32 bytes.
+- On little-endian AArch64, Advanced SIMD (NEON) handles the same 3- and
+  4-byte Sub, Average, and Paeth pixels and 16-byte Up rows.  ASIMD is part of
+  the AArch64 baseline, so no runtime dispatch is needed.
 - The scalar fallback specializes 1-, 2-, 3-, and 4-byte pixels, so palette and
   16-bit gray/alpha rows vectorize too.  6- and 8-byte pixels keep the
   runtime-size loop.
-- Non-x86 builds and CPUs without SSE2 use the scalar path.
+- Other architectures and big-endian AArch64 use the scalar path.
 
 The SIMD and scalar paths produce identical bytes, so the output does not
 depend on the host CPU.
@@ -191,21 +200,25 @@ largest allocations are the unfiltered raster (at most 512 MiB), one row block
 or Adam7 pass for decoding (at most 256 KiB plus one row), and the bounded
 compressed waves for encoding.  Decoded APNG frames share the same 512 MiB
 raw-pixel budget with the default image, and a single frame is capped at
-256 MiB.  Only one frame's filtered and compressed buffers are alive at a time.
+256 MiB.  Compressed frame data is capped at 512 MiB per frame and 512 MiB
+across the whole animation.  Only one frame's filtered and compressed buffers
+are alive at a time.
 Per-worker scratch for the heuristic filters is small; both `lz77` and
 `lz77entropy` use a shared generation-stamped hash head of up to 512 KiB.
 
 The design trades a little ratio for parallel speed: independent chunks break
 long-range matches at chunk boundaries, and non-final chunks pay a sync flush.
 The defaults keep that cost to about 1–3% on the benchmark images while making
-encoding and `piBP` decoding scale across cores.
+encoding and `piBP` decoding scale across cores.  Complete-stream work uses
+libdeflate; zlib-ng's streaming interface remains the right fit for the
+sync-flushed fragments in the parallel path.
 
 ## Limitations
 
 - Interlaced input is written back as a progressive image by default;
   `--interlace` produces Adam7 output for testing.  Interlaced APNG input is
   de-interlaced frame by frame and interlaced output re-interlaces each frame.
-- Palette and bit-depth reduction are not implemented; the pixel format is
-  preserved.
+- Palette conversion is exact and needs at most 256 distinct RGBA colors;
+  larger color sets are not quantized and keep their input format.
 - `piBP` is private metadata.  Other decoders ignore it and still decode the
   standard zlib stream.
