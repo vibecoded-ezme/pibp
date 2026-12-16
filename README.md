@@ -7,10 +7,11 @@ files also carry a private `piBP` chunk so a later run can decode those chunks
 in parallel.
 
 - Parallel encoding with independent IDAT chunks.
-- libdeflate for single-chunk encoding, APNG frames, `piBP` decoding, and
-  checksums.
+- libdeflate for single-chunk encoding, APNG frames, `piBP` block decoding,
+  and checksums.
 - Standard zlib stream; any PNG decoder can read the output.
-- Parallel `piBP` decoding for files produced by `pibp`.
+- Parallel `piBP` decoding for files produced by `pibp`, using the bundled
+  single-header `pidb.h` engine (`include/pidb.h`, `src/pidb_impl.cpp`).
 - APNG default image and animation frames decoded and re-encoded losslessly;
   `acTL` and `fcTL` metadata are preserved.
 - Adam7 input and APNG frames de-interlaced and written as a progressive image
@@ -81,11 +82,16 @@ Options:
 -v             Print chunk, decode, and size information
     --interlace Write an Adam7-interlaced PNG (testing aid; one stream,
                no piBP)
-    --keep-safe Preserve standard unsafe-to-copy color chunks
-               (cHRM, gAMA, iCCP, sBIT, sRGB, cICP)
+    --strip-safe Strip all unneeded chunks except the standard color
+                 chunks cHRM,gAMA,iCCP,sBIT,sRGB,cICP
+    --strip-all  Strip all unneeded chunks
+    --strip LIST Strip chunks listed in a comma-separated list
+    --keep LIST  Keep only chunks listed in a comma-separated list
     --no-palette Keep 8-bit truecolor images as truecolor instead of
                converting images with 256 or fewer colors to an
                indexed palette
+    --print-diff Print signed output size change from input,
+                 e.g. -0.1%, +5.0%
 -h, --help     Show this help
 -V, --version  Show the version
 ```
@@ -107,11 +113,16 @@ bytes.  Rejected experiments and their measured results are documented in
 
 Output uses only standard PNG filters 0–4 and one standard zlib stream.
 Safe-to-copy ancillary chunks keep their original before/after-IDAT positions.
-Unsafe-to-copy chunks are dropped unless pibp interprets them; the exceptions
-are `tRNS` and the APNG chunks (`acTL`, `fcTL`, `fdAT`).  `--keep-safe` also
-retains the standard color chunks `cHRM`, `gAMA`, `iCCP`, `sBIT`, `sRGB`, and
-`cICP`, whose meaning does not depend on the compressed byte stream.  Other
-unsafe-to-copy chunks, including private chunks and `dSIG`, are still dropped.
+By default the standard color chunks `cHRM`, `gAMA`, `iCCP`, `sBIT`, `sRGB`,
+and `cICP` are also retained, since they describe the decoded samples and stay
+valid after a lossless re-encode.  Other unsafe-to-copy chunks, including
+private chunks and `dSIG`, are dropped unless explicitly named with `--keep`.
+`--strip-safe` strips unneeded safe-to-copy chunks but keeps the standard
+color chunks; `--strip-all` strips all unneeded chunks; `--strip LIST` removes
+the listed chunks; and `--keep LIST` keeps only the listed optional chunks.
+PLTE, `tRNS`, the APNG chunks (`acTL`, `fcTL`, `fdAT`), and the private `piBP`
+layout are handled internally and always preserved; lists cannot name critical
+or internally managed chunks.
 APNG frame pixels are decoded with the default image and re-encoded; frame
 metadata and playback order are preserved.  Palette conversion shares one
 palette across the default image and all frames, and transparent pixels are
@@ -148,7 +159,8 @@ pibp/
 ```
 
 The build fetches pinned dependency sources into the build directory; they are
-not committed.
+not committed.  `include/pidb.h` is bundled in the source tree for parallel
+`piBP` decompression.
 
 ## Documentation
 
@@ -164,6 +176,8 @@ not committed.
   search, allocator, and the measurements behind the defaults.
 - [Experimental filters](docs/experimental-filters.md): additional selectors,
   their scoring rules, and measured results.
+- [pidb integration](docs/pidb-integration.md): how `include/pidb.h` handles
+  parallel `piBP` decompression and its decode benchmark.
 
 ## License
 

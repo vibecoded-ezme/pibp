@@ -9,12 +9,12 @@ standard zlib stream.
 
 - **Reader** (`src/png_read.cpp`): validates the chunk structure, inflates and
   unfilters the default image, de-interlaces Adam7 input, and decodes every
-  APNG frame from its `fdAT` stream.  Safe-to-copy ancillary chunks are kept
-  plus `tRNS` and APNG frame metadata.  Unsafe-to-copy chunks that pibp does not
-  interpret are dropped; `--keep-safe` retains the standard color chunks
-  (`cHRM`, `gAMA`, `iCCP`, `sBIT`, `sRGB`, `cICP`) whose meaning does not depend
-  on the compressed byte stream.  A valid `piBP` chunk selects the parallel
-  decoder.
+  APNG frame from its `fdAT` stream.  By default safe-to-copy ancillary chunks
+  and the standard color chunks (`cHRM`, `gAMA`, `iCCP`, `sBIT`, `sRGB`,
+  `cICP`) are kept, plus internally handled `tRNS` and APNG frame metadata.
+  Other unsafe-to-copy chunks are dropped.  `--strip-safe`, `--strip-all`,
+  `--strip LIST`, and `--keep LIST` select stricter stripping or an explicit
+  keep list.  A valid `piBP` chunk selects the parallel decoder.
 - **Palette reducer** (`src/png_write.cpp`): converts 8-bit truecolor images
   with at most 256 exact RGBA colors to indexed PNGs, sharing one palette
   across the default image and APNG frames.
@@ -29,8 +29,10 @@ standard zlib stream.
   CRC-32/Adler-32 checksums.
 - **Writer**: streams IDAT chunks as they complete, then writes re-encoded
   `fcTL`/`fdAT` frame groups, the private `piBP` layout chunk, and `IEND`.
-- **piBP decoder**: inflates, unfilters, and Adler-32-combines each chunk in
-  parallel when the input carries valid metadata.
+- **piBP decoder**: describes each independent chunk as a `pidb_block` and
+  uses the bundled single-header `include/pidb.h` library (`src/pidb_impl.cpp`)
+  to schedule parallel inflate/filter work, unfilter, and combine per-chunk
+  Adler-32 values.  See [`pidb-integration.md`](pidb-integration.md).
 
 ## Independent chunks
 
@@ -153,9 +155,12 @@ metadata, decoding takes the chunked path:
 3. Unfilter each chunk's rows in parallel.
 4. Combine the per-chunk Adler-32 values and check the trailer.
 
-Each worker inflates into one reusable group-sized buffer, so the decoder does
-not keep a whole-image filtered copy.  The total filtered buffers held by the
-parallel decoder are capped at 128 MiB.  Once the default image is decoded, the
+The bundled `include/pidb.h` library runs the chunk jobs in parallel and
+supplies per-block validation, worker-state lifetimes, and SYNC_FLUSH scratch
+handling; pibp's inflate callback uses libdeflate and a reusable group-sized
+filtered buffer per worker, so the decoder does not keep a whole-image filtered
+copy.  The total filtered buffers held by the parallel decoder are capped at
+128 MiB.  Once the default image is decoded, the
 compressed IDAT stream and `piBP` metadata are released before APNG frames are
 decoded.  For streamed (non-piBP) input, each APNG frame is decoded as soon as
 its last `fdAT` chunk ends, so only one frame's compressed data is alive at a

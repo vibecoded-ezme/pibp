@@ -38,8 +38,10 @@ struct CliOptions
     bool help{ false };
     bool version{ false };
     bool cutoffSet{ false };
-    bool keepSafe{ false };
     bool palette{ true };
+    bool printDiff{ false };
+    pibp::ChunkMode chunkMode{ pibp::ChunkMode::Default };
+    std::vector<std::array<char, 4>> chunkList;
 };
 
 void
@@ -75,22 +77,28 @@ usage()
         "  -v             Print chunk, decode, and size information\n"
         "      --interlace Write an Adam7-interlaced PNG (testing aid; uses\n"
         "                 one stream and omits piBP)\n"
-        "      --keep-safe Preserve standard unsafe-to-copy color chunks\n"
-        "                 (cHRM, gAMA, iCCP, sBIT, sRGB, cICP)\n"
+        "      --strip-safe Strip all unneeded chunks except the standard\n"
+        "                 color chunks cHRM,gAMA,iCCP,sBIT,sRGB,cICP\n"
+        "      --strip-all  Strip all unneeded chunks\n"
+        "      --strip LIST Strip chunks listed in a comma-separated list\n"
+        "      --keep LIST  Keep only chunks listed in a comma-separated list\n"
         "      --no-palette Keep 8-bit truecolor images as truecolor instead\n"
         "                 of converting images with 256 or fewer colors to\n"
         "                 an indexed palette\n"
+        "      --print-diff Print signed output size change from input,\n"
+        "                 e.g. -0.1%, +5.0%\n"
         "  -h, --help     Show this help\n"
         "  -V, --version  Show the version\n"
         "\n"
         "INPUT may be a PNG or APNG.  Adam7 interlaced images and APNG frames\n"
-        "are de-interlaced.  Pixel data is re-filtered and recompressed;\n"
-        "safe-to-copy ancillary chunks and APNG frame metadata are preserved.\n"
-        "Unsafe-to-copy chunks that pibp does not understand are dropped unless\n"
-        "--keep-safe preserves the standard color chunks above.  Images with\n"
-        "more than one chunk carry a private piBP chunk describing the chunk\n"
-        "layout.  Input that already carries piBP is decoded chunk by chunk\n"
-        "using the same worker count as the encoder.\n",
+        "are de-interlaced.  Pixel data is re-filtered and recompressed.\n"
+        "By default safe-to-copy ancillary chunks and the standard color chunks\n"
+        "cHRM, gAMA, iCCP, sBIT, sRGB, and cICP are preserved; other unsafe-to-\n"
+        "copy chunks are dropped unless explicitly kept with --keep.  PLTE,\n"
+        "tRNS, APNG chunks, and piBP layout are handled internally and always\n"
+        "preserved.  Images with more than one chunk carry a private piBP chunk\n"
+        "describing the chunk layout.  Input that already carries piBP is\n"
+        "decoded chunk by chunk using the same worker count as the encoder.\n",
         stdout);
 }
 
@@ -174,6 +182,81 @@ trim(const std::string& text)
     return text.substr(first, last - first + 1);
 }
 
+bool
+parse_chunk_name(const std::string& text, std::array<char, 4>& name)
+{
+    if (text.size() != 4) {
+        return false;
+    }
+    for (char c : text) {
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) {
+            return false;
+        }
+    }
+    if (text[2] < 'A' || text[2] > 'Z') {
+        return false;
+    }
+    name = { text[0], text[1], text[2], text[3] };
+    return true;
+}
+
+bool
+is_managed_chunk(const std::array<char, 4>& name)
+{
+    if (name[0] >= 'A' && name[0] <= 'Z') {
+        return true;
+    }
+    static constexpr std::array<std::array<char, 4>, 5> MANAGED{ {
+        { 't', 'R', 'N', 'S' },
+        { 'a', 'c', 'T', 'L' },
+        { 'f', 'c', 'T', 'L' },
+        { 'f', 'd', 'A', 'T' },
+        { 'p', 'i', 'B', 'P' },
+    } };
+    for (const std::array<char, 4>& candidate : MANAGED) {
+        if (candidate == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool
+parse_chunk_list(const std::string& text,
+                 std::vector<std::array<char, 4>>& chunks,
+                 const char* option)
+{
+    const size_t before = chunks.size();
+    size_t start = 0;
+    while (start <= text.size()) {
+        const size_t comma = text.find(',', start);
+        const size_t end = comma == std::string::npos ? text.size() : comma;
+        const std::string token = trim(text.substr(start, end - start));
+        if (token.empty()) {
+            std::fprintf(stderr, "pibp: empty chunk name in %s\n", option);
+            return false;
+        }
+        std::array<char, 4> name{};
+        if (!parse_chunk_name(token, name)) {
+            std::fprintf(stderr, "pibp: invalid chunk name '%s'\n",
+                         token.c_str());
+            return false;
+        }
+        if (is_managed_chunk(name)) {
+            std::fprintf(stderr,
+                         "pibp: chunk '%s' is managed internally\n",
+                         token.c_str());
+            return false;
+        }
+        chunks.push_back(name);
+        if (comma == std::string::npos) {
+            break;
+        }
+        start = comma + 1;
+    }
+    return chunks.size() != before;
+}
+
 // Parse oxipng-compatible filter lists such as "0,1,6-9" or
 // "none,sub,entropy".  "all" expands to 0-13; "fast" and "good" expand to the
 // named presets above.  Strategies are appended in the order given.
@@ -249,6 +332,15 @@ parse_options(int argc, char** argv, CliOptions& options)
 {
     bool endOfOptions = false;
     std::vector<std::string> positional;
+    auto set_chunk_mode = [&](pibp::ChunkMode mode) {
+        if (options.chunkMode != pibp::ChunkMode::Default) {
+            std::fprintf(stderr,
+                         "pibp: conflicting chunk selection options\n");
+            return false;
+        }
+        options.chunkMode = mode;
+        return true;
+    };
     for (int index = 1; index < argc; ++index) {
         const std::string arg = argv[index];
         if (!endOfOptions && arg == "--") {
@@ -359,12 +451,44 @@ parse_options(int argc, char** argv, CliOptions& options)
             options.encode.interlace = true;
             continue;
         }
-        if (!endOfOptions && arg == "--keep-safe") {
-            options.keepSafe = true;
+        if (!endOfOptions && arg == "--strip-safe") {
+            if (!set_chunk_mode(pibp::ChunkMode::StripSafe)) {
+                return false;
+            }
+            continue;
+        }
+        if (!endOfOptions && arg == "--strip-all") {
+            if (!set_chunk_mode(pibp::ChunkMode::StripAll)) {
+                return false;
+            }
+            continue;
+        }
+        if (!endOfOptions && (arg == "--strip" || arg == "--keep")) {
+            if (++index >= argc) {
+                std::fprintf(stderr, "pibp: %s needs a list\n", arg.c_str());
+                return false;
+            }
+            if (options.chunkMode != pibp::ChunkMode::Default) {
+                std::fprintf(stderr,
+                             "pibp: conflicting chunk selection options\n");
+                return false;
+            }
+            options.chunkList.clear();
+            if (!parse_chunk_list(argv[index], options.chunkList,
+                                  arg.c_str())) {
+                return false;
+            }
+            options.chunkMode = arg == "--strip"
+                ? pibp::ChunkMode::Strip
+                : pibp::ChunkMode::Keep;
             continue;
         }
         if (!endOfOptions && arg == "--no-palette") {
             options.palette = false;
+            continue;
+        }
+        if (!endOfOptions && arg == "--print-diff") {
+            options.printDiff = true;
             continue;
         }
         if (!endOfOptions && !arg.empty() && arg[0] == '-') {
@@ -456,7 +580,8 @@ main(int argc, char** argv)
             }
         }
         const pibp::ReadOptions readOptions{
-            options.encode.threads, options.encode.verbose, options.keepSafe };
+            options.encode.threads, options.encode.verbose,
+            options.chunkMode, options.chunkList };
         pibp::Image image = pibp::read_png(options.input, readOptions);
         if (options.palette && pibp::reduce_to_palette(image)
             && options.encode.verbose) {
@@ -471,6 +596,37 @@ main(int argc, char** argv)
                          entries, static_cast<unsigned>(image.bitDepth));
         }
         pibp::write_png(options.output, image, options.encode);
+        if (options.printDiff) {
+            std::error_code inputSizeError;
+            const auto inputBytes =
+                pibp::fs::file_size(options.input, inputSizeError);
+            if (inputSizeError) {
+                throw std::runtime_error("cannot inspect input size: "
+                                         + inputSizeError.message());
+            }
+            std::error_code outputSizeError;
+            const auto outputBytes =
+                pibp::fs::file_size(options.output, outputSizeError);
+            if (outputSizeError) {
+                throw std::runtime_error("cannot inspect output size: "
+                                         + outputSizeError.message());
+            }
+            const double difference = inputBytes == 0
+                ? 0.0
+                : (static_cast<double>(outputBytes)
+                   - static_cast<double>(inputBytes))
+                    / static_cast<double>(inputBytes) * 100.0;
+            char formatted[64];
+            std::snprintf(formatted, sizeof(formatted), "%+.1f%%",
+                          difference);
+            if (outputBytes == inputBytes
+                || std::strcmp(formatted, "+0.0%") == 0
+                || std::strcmp(formatted, "-0.0%") == 0) {
+                std::puts("0.00%");
+            } else {
+                std::puts(formatted);
+            }
+        }
     } catch (const std::exception& exception) {
         std::fprintf(stderr, "pibp: %s\n", exception.what());
         return 1;

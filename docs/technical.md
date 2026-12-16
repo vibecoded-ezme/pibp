@@ -3,24 +3,32 @@
 ## PNG and APNG handling
 
 `pibp` reads the default image from `IDAT`, validates the chunk structure,
-inflates and unfilters it, then writes a new `IDAT` sequence.  Ancillary chunk
-preservation follows the PNG safe-to-copy bit (the case of the fourth type
-letter): safe-to-copy chunks keep their original before/after-IDAT positions.
-Unsafe-to-copy chunks are dropped, because they may depend on the original
+inflates and unfilters it, then writes a new `IDAT` sequence.  By default
+ancillary chunk preservation follows the PNG safe-to-copy bit (the case of the
+fourth type letter): safe-to-copy chunks keep their original before/after-IDAT
+positions.  The standard color chunks `cHRM`, `gAMA`, `iCCP`, `sBIT`, `sRGB`,
+and `cICP` are also kept by default: they describe the decoded samples, which
+pibp preserves exactly, so they remain valid after re-encoding.  Other
+unsafe-to-copy chunks are dropped, because they may depend on the original
 encoding; the exceptions are `tRNS` and the APNG animation chunks (`acTL`,
-`fcTL`, `fdAT`), whose semantics pibp interprets.  `--keep-safe` additionally
-retains the standard color chunks `cHRM`, `gAMA`, `iCCP`, `sBIT`, `sRGB`, and
-`cICP`: they describe the decoded samples, which pibp preserves exactly, so
-they remain valid after re-encoding.  Private unsafe chunks and `dSIG` are
-still dropped.  APNG frames are decoded, unfiltered, and re-encoded with the
+`fcTL`, `fdAT`), whose semantics pibp interprets.  `--strip-safe` drops
+safe-to-copy chunks but keeps the six standard color chunks; `--strip-all`
+drops all optional chunks; `--strip LIST` drops the listed chunk types;
+`--keep LIST` keeps only the listed optional chunk types.  PLTE, `tRNS`,
+`acTL`, `fcTL`, `fdAT`, and `piBP` are managed internally and cannot be named
+in these lists.  APNG frames are decoded, unfiltered, and re-encoded with the
 same filter strategy as the default image; `acTL` play count, `fcTL` rectangle,
 delay, dispose, and blend metadata, and frame order are preserved.
 
 Non-piBP IDAT is inflated and unfiltered incrementally as the chunks are read;
 only a row block is held.  piBP input is buffered for parallel decoding and its
-IDAT/`piBP` buffers are released before APNG frames.  Streamed APNG frames are
-decoded as soon as their last `fdAT` chunk ends, so only one frame's compressed
-data is alive at a time.
+IDAT/`piBP` buffers are released before APNG frames.  Parallel piBP decoding is
+delegated to the bundled single-header `include/pidb.h` library (compiled in
+`src/pidb_impl.cpp`): each validated piBP entry becomes a `pidb_block`, and
+pidb schedules the workers while an inflate callback uses libdeflate and
+unfilters each group.  See [`pidb-integration.md`](pidb-integration.md).
+Streamed APNG frames are decoded as soon as their last `fdAT` chunk ends, so
+only one frame's compressed data is alive at a time.
 
 Adam7 interlaced input is de-interlaced into a progressive raster and written
 back as a non-interlaced image.  Interlaced APNG frames are de-interlaced the
@@ -169,9 +177,10 @@ both bounds before emitting metadata.
   16-bit images, and existing indexed images keep their input format.
   Quantization and general bit-depth reduction are not implemented.
 - Single-chunk/`--cutoff` encoding and APNG frame compression use libdeflate
-  raw DEFLATE; `piBP` chunks are decompressed with libdeflate and
-  CRC-32/Adler-32 use its checksum routines.  The independent chunk encoder and
-  streaming PNG decode use zlib-ng's streaming API.
+  raw DEFLATE; `piBP` chunks are decompressed with libdeflate by the bundled
+  `include/pidb.h` parallel engine, and CRC-32/Adler-32 use libdeflate's
+  checksum routines.  The independent chunk encoder and streaming PNG decode
+  use zlib-ng's streaming API.
 - Row unfiltering uses SSE2/AVX2 on x86-64 and NEON on little-endian AArch64
   for 8-bit 3- and 4-byte pixels; the scalar fallback covers other formats and
   architectures, with compile-time specializations for 1-, 2-, 3-, and 4-byte

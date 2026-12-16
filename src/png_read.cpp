@@ -1,16 +1,13 @@
 #include "png.hpp"
 #include "codec.hpp"
+#include "pidb.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cerrno>
 #include <cstring>
-#include <exception>
 #include <limits>
 #include <memory>
-#include <mutex>
 #include <stdexcept>
-#include <thread>
 #include <utility>
 
 #include <zlib.h>
@@ -81,8 +78,7 @@ is_safe_to_copy(const std::array<char, 4>& type)
 
 // Standard unsafe-to-copy color chunks whose meaning depends only on the
 // decoded samples, color type, and bit depth, all of which pibp preserves.
-// They stay valid after a lossless re-encode, so --keep-safe may retain them.
-// Digital signatures, palettes, and unknown or private chunks stay dropped.
+// They stay valid after a lossless re-encode and are kept by default.
 bool
 is_standard_chunk_safe_to_keep(const std::array<char, 4>& type)
 {
@@ -98,6 +94,39 @@ is_standard_chunk_safe_to_keep(const std::array<char, 4>& type)
         if (candidate == type) {
             return true;
         }
+    }
+    return false;
+}
+
+bool
+chunk_in_list(const std::vector<std::array<char, 4>>& list,
+              const std::array<char, 4>& type)
+{
+    for (const std::array<char, 4>& candidate : list) {
+        if (candidate == type) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool
+should_keep_chunk(const ReadOptions& options,
+                  const std::array<char, 4>& type)
+{
+    const bool safe = is_safe_to_copy(type);
+    const bool standard = is_standard_chunk_safe_to_keep(type);
+    switch (options.chunkMode) {
+        case ChunkMode::Default:
+            return safe || standard;
+        case ChunkMode::StripSafe:
+            return standard;
+        case ChunkMode::StripAll:
+            return false;
+        case ChunkMode::Strip:
+            return (safe || standard) && !chunk_in_list(options.chunkList, type);
+        case ChunkMode::Keep:
+            return chunk_in_list(options.chunkList, type);
     }
     return false;
 }
@@ -1384,28 +1413,6 @@ parse_pibp(const std::vector<uint8_t>& data, PibpInfo& info)
     return true;
 }
 
-bool
-inflate_group(RawDecompressor& decoder,
-              std::vector<uint8_t>& completed,
-              const uint8_t* input,
-              size_t inputSize,
-              uint8_t* output,
-              size_t outputSize,
-              bool last)
-{
-    if (!last) {
-        // Non-final chunks end with Z_SYNC_FLUSH.  Append an empty
-        // fixed-Huffman final block to complete the raw stream.
-        completed.resize(inputSize + 2);
-        std::memcpy(completed.data(), input, inputSize);
-        completed[inputSize] = 0x03;
-        completed[inputSize + 1] = 0x00;
-        input = completed.data();
-        inputSize += 2;
-    }
-    return decoder.decompress(input, inputSize, output, outputSize);
-}
-
 void
 decode_frame_rectangle(const std::vector<uint8_t>& compressed,
                        uint32_t width,
@@ -1487,6 +1494,111 @@ struct DecodeGroup
     size_t compressedSize{ 0 };
     size_t uncompressedSize{ 0 };
 };
+
+struct PidbDecodeContext
+{
+    const std::vector<DecodeGroup>* groups{ nullptr };
+    const uint8_t* rawBase{ nullptr };
+    size_t rowBytes{ 0 };
+    uint8_t bytesPerPixel{ 1 };
+    size_t maxGroupSize{ 0 };
+    uint32_t* adlers{ nullptr };
+};
+
+struct PidbDecodeState
+{
+    RawDecompressor decoder;
+    std::unique_ptr<uint8_t[]> filtered;
+};
+
+int
+pidb_decode_worker_init(void** state, uint32_t workerIndex, void* userdata)
+{
+    (void)workerIndex;
+    const PidbDecodeContext* context =
+        static_cast<const PidbDecodeContext*>(userdata);
+    try {
+        std::unique_ptr<PidbDecodeState> value(new PidbDecodeState());
+        value->filtered.reset(new uint8_t[context->maxGroupSize]);
+        *state = value.release();
+        return 0;
+    } catch (...) {
+        return -1;
+    }
+}
+
+void
+pidb_decode_worker_free(void* state, uint32_t workerIndex, void* userdata)
+{
+    (void)workerIndex;
+    (void)userdata;
+    delete static_cast<PidbDecodeState*>(state);
+}
+
+int
+pidb_decode_inflate(const void* input,
+                    size_t inputSize,
+                    void* output,
+                    size_t outputSize,
+                    size_t* actualOutput,
+                    void* workerState,
+                    void* userdata)
+{
+    const PidbDecodeContext* context =
+        static_cast<const PidbDecodeContext*>(userdata);
+    PidbDecodeState* state = static_cast<PidbDecodeState*>(workerState);
+    const std::vector<DecodeGroup>& groups = *context->groups;
+    const uintptr_t outputAddress =
+        reinterpret_cast<uintptr_t>(static_cast<uint8_t*>(output));
+    const uintptr_t baseAddress =
+        reinterpret_cast<uintptr_t>(context->rawBase);
+    if (outputAddress < baseAddress) {
+        return 1;
+    }
+    const uint64_t outputOffset = outputAddress - baseAddress;
+    if (outputOffset % context->rowBytes != 0) {
+        return 2;
+    }
+    const uint64_t row = outputOffset / context->rowBytes;
+    size_t lo = 0;
+    size_t hi = groups.size();
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        if (static_cast<uint64_t>(groups[mid].startRow) <= row) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo == 0) {
+        return 3;
+    }
+    const size_t index = lo - 1;
+    const DecodeGroup& group = groups[index];
+    if (row < static_cast<uint64_t>(group.startRow)
+        || row >= static_cast<uint64_t>(group.startRow) + group.rows) {
+        return 4;
+    }
+    if (outputSize != static_cast<size_t>(group.rows) * context->rowBytes) {
+        return 5;
+    }
+    if (!state->decoder.decompress(static_cast<const uint8_t*>(input),
+                                   inputSize, state->filtered.get(),
+                                   group.uncompressedSize)) {
+        return 6;
+    }
+    // Every chunk after the first must start with None or Sub so it does not
+    // depend on the previous chunk's last row.
+    if (index != 0 && state->filtered[0] > 1U) {
+        return 7;
+    }
+    context->adlers[index] = adler32_bytes(
+        0, state->filtered.get(), group.uncompressedSize);
+    unfilter(state->filtered.get(), context->rowBytes, group.rows,
+             context->bytesPerPixel, static_cast<uint8_t*>(output));
+    *actualOutput = outputSize;
+    return 0;
+}
 
 // Decode a piBP-tagged IDAT stream chunk by chunk.  Non-final chunks are
 // completed with an empty final block, so every group can be inflated and
@@ -1597,74 +1709,48 @@ decode_chunked(const Image& image,
     std::vector<uint32_t> adlers(groups.size(), 0);
     raw.assign(image.rowBytes * static_cast<size_t>(image.height), 0);
 
-    std::atomic<bool> failed{ false };
-    std::mutex errorMutex;
-    std::exception_ptr error;
-
-    auto worker = [&](size_t index) {
-        try {
-            // One group-sized buffer and one inflate state per worker,
-            // reused across its groups, instead of a whole-image filtered
-            // buffer.
-            RawDecompressor decoder;
-            std::vector<uint8_t> completed;
-            std::unique_ptr<uint8_t[]> buffer(new uint8_t[maxGroupSize]);
-            for (size_t i = index; i < groups.size() && !failed.load();
-                 i += workers) {
-                const DecodeGroup& group = groups[i];
-                if (!inflate_group(
-                        decoder, completed,
-                        compressed.data() + group.compressedOffset,
-                        group.compressedSize, buffer.get(),
-                        group.uncompressedSize, i + 1 == groups.size())) {
-                    failed.store(true);
-                    return;
-                }
-                // Every chunk after the first must start with None or Sub so
-                // it does not depend on the previous chunk's last row.
-                if (i != 0 && buffer[0] > 1U) {
-                    failed.store(true);
-                    return;
-                }
-                adlers[i] = adler32_bytes(0, buffer.get(),
-                                          group.uncompressedSize);
-                unfilter(buffer.get(), image.rowBytes,
-                         group.rows, bytesPerPixel,
-                         raw.data() + static_cast<size_t>(group.startRow)
-                             * image.rowBytes);
-            }
-        } catch (...) {
-            std::lock_guard<std::mutex> lock(errorMutex);
-            if (!error) {
-                error = std::current_exception();
-            }
-            failed.store(true);
-        }
-    };
-
-    if (workers == 1) {
-        worker(0);
-    } else {
-        std::vector<std::thread> pool;
-        pool.reserve(workers);
-        try {
-            for (size_t i = 0; i < workers; ++i) {
-                pool.emplace_back(worker, i);
-            }
-        } catch (...) {
-            failed.store(true);
-            for (std::thread& thread : pool) {
-                if (thread.joinable()) {
-                    thread.join();
-                }
-            }
-            return false;
-        }
-        for (std::thread& thread : pool) {
-            thread.join();
+    std::vector<pidb_block> blocks(groups.size());
+    for (size_t i = 0; i < groups.size(); ++i) {
+        const DecodeGroup& group = groups[i];
+        pidb_block& block = blocks[i];
+        std::memset(&block, 0, sizeof(block));
+        block.input.offset = group.compressedOffset;
+        block.input.size = group.compressedSize;
+        block.output.offset = static_cast<uint64_t>(group.startRow)
+            * image.rowBytes;
+        block.output.size = static_cast<uint64_t>(group.rows)
+            * image.rowBytes;
+        if (i + 1 < groups.size()) {
+            block.flags = PIDB_BLOCK_SYNC_FLUSH;
         }
     }
-    if (failed.load() || error) {
+
+    PidbDecodeContext decodeContext;
+    decodeContext.groups = &groups;
+    decodeContext.rawBase = raw.data();
+    decodeContext.rowBytes = image.rowBytes;
+    decodeContext.bytesPerPixel = bytesPerPixel;
+    decodeContext.maxGroupSize = maxGroupSize;
+    decodeContext.adlers = adlers.data();
+
+    pidb_config config;
+    std::memset(&config, 0, sizeof(config));
+    config.backend.capabilities = static_cast<uint32_t>(
+        PIDB_BACKEND_CAP_INFLATE | PIDB_BACKEND_CAP_WORKER_STATE);
+    config.backend.inflate = pidb_decode_inflate;
+    config.backend.worker_init = pidb_decode_worker_init;
+    config.backend.worker_free = pidb_decode_worker_free;
+    config.backend.userdata = &decodeContext;
+    config.worker_count = static_cast<uint32_t>(workers);
+    pidb_context* pidbContext = nullptr;
+    if (pidb_context_create(&config, &pidbContext) != PIDB_OK) {
+        return false;
+    }
+    const pidb_result decodeResult = pidb_run(
+        pidbContext, compressed.data(), compressed.size(),
+        raw.data(), raw.size(), blocks.data(), blocks.size());
+    pidb_context_destroy(pidbContext);
+    if (decodeResult != PIDB_OK) {
         return false;
     }
 
@@ -2241,13 +2327,9 @@ read_png(const fs::path& path, const ReadOptions& options)
                 afterIdat = true;
             }
             // PLTE, tRNS, acTL, fcTL, and fdAT are handled above because pibp
-            // understands them.  Every other unsafe-to-copy chunk may depend
-            // on the original encoding, so it is dropped unless --keep-safe
-            // recognizes it as standard color metadata that stays valid when
-            // only the compressed representation changes.
-            if (!is_safe_to_copy(chunk.type)
-                && !(options.keepSafe
-                     && is_standard_chunk_safe_to_keep(chunk.type))) {
+            // understands them and must retain them.  Other ancillary chunks
+            // follow the selected keep/strip policy.
+            if (!should_keep_chunk(options, chunk.type)) {
                 continue;
             }
             if (!sawIdat) {

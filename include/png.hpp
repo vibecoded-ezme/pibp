@@ -60,13 +60,22 @@ struct Image
     std::vector<Chunk> after;
 };
 
+enum class ChunkMode
+{
+    Default,
+    StripSafe,
+    StripAll,
+    Strip,
+    Keep
+};
+
 struct ReadOptions
 {
     size_t threads{ 0 };
     bool verbose{ false };
-    // Preserve the standard unsafe-to-copy color chunks whose meaning does
-    // not depend on the compressed byte stream.
-    bool keepSafe{ false };
+    ChunkMode chunkMode{ ChunkMode::Default };
+    // Optional chunk names for ChunkMode::Strip and ChunkMode::Keep.
+    std::vector<std::array<char, 4>> chunkList;
 };
 
 // Row-filter strategies, numbered like oxipng's -f/--filters option so the

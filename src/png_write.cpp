@@ -1858,7 +1858,7 @@ reduce_to_palette_impl(Image& image)
     image.channels = 1;
 
     // Standard color chunks must stay before PLTE.  Partition rather than
-    // putting PLTE first so --keep-safe output still follows PNG ordering.
+    // putting PLTE first so retained color metadata still follows PNG ordering.
     auto precedes_plte = [](const Chunk& chunk) {
         static constexpr std::array<std::array<char, 4>, 6> BEFORE{ {
             { 'c', 'H', 'R', 'M' },

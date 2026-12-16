@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.17)
-project(pibp VERSION 0.5.0 LANGUAGES C CXX)
+project(pibp VERSION 0.6.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -102,6 +102,7 @@ add_executable(pibp
   src/main.cpp
   src/common.cpp
   src/codec.cpp
+  src/pidb_impl.cpp
   src/png_read.cpp
   src/png_write.cpp)
 
@@ -174,4 +175,5 @@ install(FILES README.md LICENSE
         DESTINATION "${CMAKE_INSTALL_DOCDIR}" COMPONENT pibp OPTIONAL)
 install(FILES docs/build.md docs/design.md docs/technical.md
         docs/benchmarks.md docs/benchmarks-dev.md docs/experimental-filters.md
+        docs/pidb-integration.md
         DESTINATION "${CMAKE_INSTALL_DOCDIR}/docs" COMPONENT pibp OPTIONAL)

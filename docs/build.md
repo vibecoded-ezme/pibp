@@ -29,8 +29,9 @@ cmake --build build -j
 
 The build fetches zlib-ng 2.3.3 and libdeflate 1.26 into the build directory.
 zlib-ng provides the streaming compressor used by the independent-chunk path;
-libdeflate handles complete raw DEFLATE streams and checksums.  Nothing is
-installed system-wide by default.
+libdeflate handles complete raw DEFLATE streams and checksums.  Parallel `piBP`
+decompression uses the bundled single-header `include/pidb.h` library, compiled
+through `src/pidb_impl.cpp`.  Nothing is installed system-wide by default.
 
 ## Install
 
@@ -115,10 +116,11 @@ cmake --build build-musl -j
 
 `make musl` enables mimalloc by default.  Static musl builds measured with
 Clang and an `x86_64-linux-musl` cross sysroot showed mimalloc reducing
-parallel `piBP` decode time by about 7%, medium- and large-image encoding time
-by about 5–6%, single-thread Sub time by 3%, and 1024×1024 encoding time by
-about 1%; the smallest image improved slightly.  It costs up to roughly 35 MiB
-of additional peak RSS.  Disable it with `make musl MUSL_MIMALLOC=0`.
+parallel `piBP` decode time by about 15%, 1024×1024 encoding time by about 11%,
+single-thread Sub time by 5%, medium-image encoding time by about 3%, and
+large-image encoding time by about 1%; it was neutral on the smallest image.
+It costs up to roughly 34 MiB of additional peak RSS.  Disable it with
+`make musl MUSL_MIMALLOC=0`.
 
 ## Static musl with clang
 
@@ -155,12 +157,13 @@ libdeflate handles the paths where the whole input is available:
 - PNG CRC-32 and zlib Adler-32 checksums.
 
 zlib-ng provides the streaming API used by the independent-chunk compressor
-and streaming PNG decode.  On the 602-file sample (4.30 GB raw; 599 files
-encoded), the parallel default encoded in 25.4 s wall time and produced
-749.407 MB.  Forcing a single stream with `--cutoff 131072` took 54.2 s wall
-time with 34% less CPU and produced 736.038 MB, 1.78% smaller.  Across 181
-valid APNG files (13.19 GB raw with frames), encoding took 80.2 s and produced
-1151.520 MB at 164.6 MB/s wall.  Details and per-size results are in
+and streaming PNG decode.  Parallel `piBP` decompression is provided by the
+bundled `include/pidb.h` engine.  On the 551-file sample (4.30 GB raw; all 551
+files encoded), the parallel default encoded in 27.1 s wall time and produced
+733.087 MB.  Forcing a single stream with `--cutoff 131072` took 54.2 s wall
+time with 34% less CPU and produced 722.574 MB, 1.43% smaller.  Across 181
+valid APNG files (13.19 GB raw with frames), encoding took 80.5 s and produced
+1151.521 MB at 163.8 MB/s wall.  Details and per-size results are in
 [developer benchmarks](benchmarks-dev.md#compression-backends).
 
 ## mimalloc on glibc
@@ -192,9 +195,13 @@ make TOOLCHAIN=/path/to/toolchain.cmake
   `PIBP_MIMALLOC=ON`
 - libdeflate 1.26, pinned commit
   `92e6a0db9fa848d742f9eb286c92afc60f2c3dda`
+- pidb 1.0.0, vendored single-header C library at `include/pidb.h`, compiled
+  through `src/pidb_impl.cpp`
 
-CMake fetches dependency sources into the build directory; they are not
-committed.  To build offline, point `FETCHCONTENT_SOURCE_DIR_ZLIBNG`,
+CMake fetches the third-party dependency sources into the build directory; they
+are not committed.  `include/pidb.h` is part of the source tree, and parallel
+`piBP` decoding uses it as described in
+[pidb integration](pidb-integration.md).  To build offline, point `FETCHCONTENT_SOURCE_DIR_ZLIBNG`,
 `FETCHCONTENT_SOURCE_DIR_MIMALLOC`, and `FETCHCONTENT_SOURCE_DIR_LIBDEFLATE`
 at local checkouts and set `FETCHCONTENT_FULLY_DISCONNECTED=ON`.
 

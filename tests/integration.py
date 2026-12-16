@@ -790,8 +790,8 @@ def main():
         with open(os.path.join(work, "meta.png"), "wb") as handle:
             handle.write(meta)
 
-        # Safe-to-copy ancillary chunks survive; unsafe-to-copy chunks that
-        # pibp does not interpret are dropped.
+        # Safe-to-copy and standard color chunks survive by default;
+        # unknown unsafe-to-copy chunks are dropped unless explicitly kept.
         mixed = make_png(32, 32, 8, 2, meta_rows,
                          extras=[(b"vpAg", b"keep-before"),
                                  (b"vpAG", b"drop-before"),
@@ -1017,32 +1017,70 @@ def main():
         mixed_chunks = [(kind, payload) for kind, payload in mixed_out["chunks"]
                         if kind in (b"vpAg", b"vpAG", b"gAMA")]
         check(mixed_chunks == [(b"vpAg", b"keep-before"),
+                               (b"gAMA", struct.pack(">I", 45455)),
                                (b"vpAg", b"keep-after")],
-              "only safe-to-copy ancillary chunks are preserved")
+              "safe and standard chunks are preserved by default")
 
-        color_default = os.path.join(work, "color-meta-default.png")
-        color_kept = os.path.join(work, "color-meta-kept.png")
-        run(binary, ["-b", "4", "-p", "1", "-f", color_meta_path,
-                     color_default])
-        run(binary, ["-b", "4", "-p", "1", "--keep-safe", "-f",
-                     color_meta_path, color_kept])
         color_kept_types = [b"cHRM", b"gAMA", b"iCCP", b"sBIT", b"sRGB",
                             b"cICP"]
-        default_chunks = [(kind, payload) for kind, payload in
-                          decode_png(open(color_default, "rb").read())["chunks"]
-                          if kind in color_kept_types + [b"vpAg", b"vpAG",
-                                                          b"dSIG"]]
-        check(default_chunks == [(b"vpAg", b"safe")],
-              "--keep-safe off drops unsafe color chunks")
-        kept = decode_png(open(color_kept, "rb").read())
-        kept_chunks = [(kind, payload) for kind, payload in kept["chunks"]
-                       if kind in color_kept_types + [b"vpAg", b"vpAG",
-                                                       b"dSIG"]]
-        check(kept_chunks == [chunk for chunk in color_meta_chunks
-                              if chunk[0] in color_kept_types + [b"vpAg"]],
-              "--keep-safe preserves standard unsafe color chunks")
-        check(kept["raw"] == b"".join(meta_rows),
-              "--keep-safe round trip")
+        color_meta_types = color_kept_types + [b"vpAg", b"vpAG", b"dSIG"]
+
+        def color_chunks_for(name, args):
+            out_path = os.path.join(work, name)
+            result = run(binary, ["-b", "4", "-p", "1"] + args + [
+                "-f", color_meta_path, out_path])
+            decoded = decode_png(open(out_path, "rb").read())
+            chunks = [(kind, payload) for kind, payload in decoded["chunks"]
+                      if kind in color_meta_types]
+            check(decoded["raw"] == b"".join(meta_rows),
+                  f"color chunk option {name} round trip")
+            return chunks
+
+        default_chunks = color_chunks_for("color-meta-default.png", [])
+        check(default_chunks == [chunk for chunk in color_meta_chunks
+                                 if chunk[0] in color_kept_types + [b"vpAg"]],
+              "default keeps standard color and safe-to-copy chunks")
+        strip_safe_chunks = color_chunks_for("color-meta-strip-safe.png",
+                                             ["--strip-safe"])
+        check(strip_safe_chunks == [chunk for chunk in color_meta_chunks
+                                    if chunk[0] in color_kept_types],
+              "--strip-safe keeps standard color chunks only")
+        strip_all_chunks = color_chunks_for("color-meta-strip-all.png",
+                                            ["--strip-all"])
+        check(strip_all_chunks == [], "--strip-all drops optional chunks")
+        strip_list_chunks = color_chunks_for(
+            "color-meta-strip-list.png", ["--strip", "cHRM, vpAg"])
+        check(strip_list_chunks == [chunk for chunk in color_meta_chunks
+                                    if chunk[0] in
+                                    [b"gAMA", b"iCCP", b"sBIT", b"sRGB",
+                                     b"cICP", b"vpAG", b"dSIG"]
+                                    and chunk[0] in color_kept_types],
+              "--strip list removes listed chunks")
+        keep_list_chunks = color_chunks_for(
+            "color-meta-keep-list.png", ["--keep", "cHRM,vpAG"])
+        check(keep_list_chunks == [chunk for chunk in color_meta_chunks
+                                   if chunk[0] in [b"cHRM", b"vpAG"]],
+              "--keep list retains only listed chunks")
+
+        # Internal chunks (PLTE, tRNS, APNG) are retained by --strip-all.
+        strip_all_palette = os.path.join(work, "palette-strip-all.png")
+        run(binary, ["-b", "4", "--strip-all", "-f",
+                     os.path.join(work, "palette.png"), strip_all_palette])
+        stripped_palette = decode_png(open(strip_all_palette, "rb").read())
+        check(stripped_palette["raw"] == decode_png(palette_png)["raw"],
+              "--strip-all palette round trip")
+        check(any(kind == b"tRNS" for kind, _ in stripped_palette["chunks"]),
+              "--strip-all preserves tRNS")
+        strip_all_apng = os.path.join(work, "apng-strip-all.png")
+        apng_strip_src = os.path.join(work, "palette-apng.png")
+        run(binary, ["-b", "4", "--strip-all", "-f",
+                     apng_strip_src, strip_all_apng])
+        stripped_apng = decode_apng(open(strip_all_apng, "rb").read())
+        original_apng = decode_apng(open(apng_strip_src, "rb").read())
+        check(rgba8(stripped_apng["default"]) == rgba8(
+            original_apng["default"]) and len(stripped_apng["frames"])
+            == len(original_apng["frames"]),
+            "--strip-all preserves APNG frames")
 
         palette_out = decode_png(
             open(os.path.join(work, "palette-out.png"), "rb").read())
@@ -1150,7 +1188,7 @@ def main():
 
         # Palette sBIT has three samples; the RGBA alpha sample is dropped.
         sbit_out = os.path.join(work, "palette-rgba-sbit-out.png")
-        run(binary, ["-b", "4", "--keep-safe", "-f",
+        run(binary, ["-b", "4", "-f",
                      os.path.join(work, "palette-rgba-sbit.png"), sbit_out])
         sbit_data = decode_png(open(sbit_out, "rb").read())
         sbit_chunks = [payload for kind, payload in sbit_data["chunks"]
@@ -1745,8 +1783,56 @@ def main():
         check("too large" in large_result.stderr,
               "oversized pixel data is rejected")
 
+        # --print-diff reports the signed output size change from the input.
+        def expected_diff(input_size, output_size):
+            if input_size == output_size:
+                return "0.00%\n"
+            percent = (output_size - input_size) / input_size * 100.0
+            text = f"{percent:+.1f}%\n"
+            if text in ("+0.0%\n", "-0.0%\n"):
+                return "0.00%\n"
+            return text
+
+        diff_path = os.path.join(work, "rgb-diff.png")
+        diff_result = run(binary, ["--print-diff", "-f", rgb_path, diff_path])
+        check(diff_result.stdout == expected_diff(
+            os.path.getsize(rgb_path), os.path.getsize(diff_path)),
+              "--print-diff prints the size change")
+        diff_input = os.path.join(work, "diff-input.png")
+        with open(diff_input, "wb") as handle:
+            handle.write(make_png(1, 1, 8, 2, [b"\xff\x00\x00"]))
+        larger_path = os.path.join(work, "rgb-diff-larger.png")
+        larger_result = run(binary, ["--print-diff", "-l", "0",
+                                     "--no-palette", "--filter", "none",
+                                     "-f", diff_input, larger_path])
+        check(larger_result.stdout == expected_diff(
+            os.path.getsize(diff_input), os.path.getsize(larger_path)),
+              "--print-diff positive size change")
+        check(larger_result.stdout.startswith("+"),
+              "--print-diff prefixes increases with +")
+        check(run(binary, ["-f", rgb_path,
+                           os.path.join(work, "rgb-no-diff.png")]).stdout == "",
+              "output stays quiet without --print-diff")
+
+        # Invalid or conflicting chunk selection options are usage errors.
+        cli_out = os.path.join(work, "chunk-option-error.png")
+        for chunk_args in (
+                ["--strip", ""],
+                ["--strip", "bad"],
+                ["--strip", "tRNS"],
+                ["--keep", "acTL"],
+                ["--strip-safe", "--strip-all"],
+                ["--strip-safe", "--strip", "tEXt"],
+                ["--strip", "tEXt", "--keep", "tEXt"],
+                ["--keep-safe"]):
+            run(binary, chunk_args + [rgb_path, cli_out], expect=2)
+
         # Help and version work without positional arguments.
-        check(run(binary, ["--help"]).returncode == 0, "--help")
+        help_result = run(binary, ["--help"])
+        check(help_result.returncode == 0, "--help")
+        for option in ("--print-diff", "--strip-safe", "--strip-all",
+                       "--strip", "--keep"):
+            check(option in help_result.stdout, f"--help lists {option}")
         check(run(binary, ["--version"]).returncode == 0, "--version")
 
         if shutil.which("identify"):
