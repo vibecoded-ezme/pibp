@@ -806,8 +806,8 @@ def main():
         with open(os.path.join(work, "mixed.png"), "wb") as handle:
             handle.write(mixed)
 
-        # Standard unsafe-to-copy color chunks are dropped by default and
-        # preserved with --keep-safe; unknown unsafe chunks stay dropped.
+        # Standard unsafe-to-copy color chunks are preserved by default and
+        # by --strip-safe; unknown unsafe chunks stay dropped.
         color_meta_chunks = [
             (b"cHRM", struct.pack(">8I", 31270, 32900, 64000, 33000,
                                   30000, 60000, 15000, 6000)),
@@ -1786,12 +1786,9 @@ def main():
         # --print-diff reports the signed output size change from the input.
         def expected_diff(input_size, output_size):
             if input_size == output_size:
-                return "0.00%\n"
+                return "0.0%\n"
             percent = (output_size - input_size) / input_size * 100.0
-            text = f"{percent:+.1f}%\n"
-            if text in ("+0.0%\n", "-0.0%\n"):
-                return "0.00%\n"
-            return text
+            return f"{percent:+.1f}%\n"
 
         diff_path = os.path.join(work, "rgb-diff.png")
         diff_result = run(binary, ["--print-diff", "-f", rgb_path, diff_path])
@@ -1813,6 +1810,35 @@ def main():
         check(run(binary, ["-f", rgb_path,
                            os.path.join(work, "rgb-no-diff.png")]).stdout == "",
               "output stays quiet without --print-diff")
+        check(run(binary, ["--force", rgb_path,
+                           os.path.join(work, "rgb-no-diff.png")]).returncode == 0,
+              "--force alias")
+
+        # Near-zero size changes keep their sign.
+        near_input = os.path.join(work, "diff-near-zero-input.png")
+        near_output = os.path.join(work, "diff-near-zero-output.png")
+        delta = os.path.getsize(larger_path) - os.path.getsize(diff_input)
+        check(delta != 0, "--print-diff near-zero delta is nonzero")
+        padding = max(100000, abs(delta) * 5000)
+        with open(near_input, "wb") as handle:
+            handle.write(PNG_SIG)
+            for kind, payload in parse_chunks(open(diff_input, "rb").read()):
+                if kind == b"IDAT":
+                    handle.write(make_chunk(
+                        b"tEXt", b"note\x00" + b"x" * padding))
+                handle.write(make_chunk(kind, payload))
+        near_result = run(binary, ["--print-diff", "-l", "0",
+                                   "--no-palette", "--filter", "none",
+                                   "-f", near_input, near_output])
+        in_size = os.path.getsize(near_input)
+        out_size = os.path.getsize(near_output)
+        check(out_size - in_size == delta,
+              "--print-diff near-zero preserves delta")
+        check(abs((out_size - in_size) / in_size * 100.0) < 0.05,
+              "--print-diff near-zero setup")
+        expected_sign = "+0.0%\n" if out_size > in_size else "-0.0%\n"
+        check(near_result.stdout == expected_sign,
+              "--print-diff near-zero keeps sign")
 
         # Invalid or conflicting chunk selection options are usage errors.
         cli_out = os.path.join(work, "chunk-option-error.png")
@@ -1827,12 +1853,52 @@ def main():
                 ["--keep-safe"]):
             run(binary, chunk_args + [rgb_path, cli_out], expect=2)
 
+        # Numeric options enforce their documented ranges and accept only
+        # unsigned decimal digits (no leading whitespace or plus sign).
+        bounds_out = os.path.join(work, "cli-bounds-out.png")
+        for numeric_args in (
+                ["-b", "3"],
+                ["-b", "131073"],
+                ["-b", " 4"],
+                ["-b", "+4"],
+                ["--cutoff", "131073"],
+                ["--cutoff", "-1"],
+                ["-l", "10"],
+                ["-l", "+6"],
+                ["-p", "-1"],
+                ["-p", "2x"]):
+            run(binary, numeric_args + ["-f", rgb_path, bounds_out], expect=2)
+        for numeric_args in (
+                ["-b", "4"],
+                ["-b", "131072"],
+                ["--cutoff", "0"],
+                ["--cutoff", "131072"],
+                ["-p", "65"],
+                ["-l", "0"],
+                ["-l", "9"]):
+            run(binary, numeric_args + ["-f", rgb_path, bounds_out])
+            check(os.path.isfile(bounds_out),
+                  f"valid numeric option {' '.join(numeric_args)}")
+
         # Help and version work without positional arguments.
         help_result = run(binary, ["--help"])
         check(help_result.returncode == 0, "--help")
-        for option in ("--print-diff", "--strip-safe", "--strip-all",
-                       "--strip", "--keep"):
+        for option in ("-b N", "-p N", "-l N", "-o FILE",
+                       "-f, --force", "-v, --verbose",
+                       "-h, --help", "-V, --version"):
             check(option in help_result.stdout, f"--help lists {option}")
+        check("--print-diff" not in help_result.stdout,
+              "short --help omits expanded options")
+        verbose_help = run(binary, ["--help", "--verbose"])
+        check(verbose_help.returncode == 0, "--help --verbose")
+        for option in ("--cutoff", "--filter", "--interlace", "--strip",
+                       "--keep", "--strip-safe", "--strip-all",
+                       "--print-diff"):
+            check(option in verbose_help.stdout,
+                  f"--help --verbose lists {option}")
+        check(run(binary, ["--verbose", "--help"]).stdout
+              == verbose_help.stdout,
+              "help option order is irrelevant")
         check(run(binary, ["--version"]).returncode == 0, "--version")
 
         if shutil.which("identify"):

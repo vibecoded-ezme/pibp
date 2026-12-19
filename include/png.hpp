@@ -106,8 +106,8 @@ struct EncodeOptions
 {
     int level{ 6 };
     size_t threads{ 0 };
-    size_t chunkSize{ 128U * 1024U };
-    size_t cutoff{ 128U * 1024U };
+    size_t chunkSize{ 128ULL * 1024U };
+    size_t cutoff{ 128ULL * 1024U };
     // Strategy used when `filters` is empty.
     int filter{ FILTER_AUTO };
     // Candidate strategies.  When more than one is given, each is encoded and
@@ -122,9 +122,7 @@ struct EncodeOptions
 struct EncodeStats
 {
     size_t outputBytes{ 0 };
-    size_t inputBytes{ 0 };
     size_t chunks{ 0 };
-    size_t compressedBytes{ 0 };
 };
 
 Image read_png(const fs::path& path, const ReadOptions& options = {});

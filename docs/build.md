@@ -3,7 +3,7 @@
 ## Requirements
 
 - CMake ≥ 3.17
-- A C++17 compiler (GCC or Clang)
+- C and C++17 compilers (GCC or Clang)
 - pthreads
 - git, for fetching pinned dependency sources
 - Python 3 for the integration tests and benchmark helpers
@@ -19,8 +19,8 @@ make
 ```
 
 The binary is `build/pibp`.  `make V=1` shows the compiler commands, `make
-O=dir` changes the build directory, and `make help` lists every target and
-variable.  Or use CMake directly:
+O=dir` changes the build directory, and `make help` lists the build targets and
+variables.  Or use CMake directly:
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -28,8 +28,9 @@ cmake --build build -j
 ```
 
 The build fetches zlib-ng 2.3.3 and libdeflate 1.26 into the build directory.
-zlib-ng provides the streaming compressor used by the independent-chunk path;
-libdeflate handles complete raw DEFLATE streams and checksums.  Parallel `piBP`
+zlib-ng provides the streaming compressor used by the independent-chunk path
+and the streaming decoder fallback; libdeflate handles complete raw DEFLATE
+streams, small buffered PNG decode, and checksums.  Parallel `piBP`
 decompression uses the bundled single-header `include/pidb.h` library, compiled
 through `src/pidb_impl.cpp`.  Nothing is installed system-wide by default.
 
@@ -66,8 +67,9 @@ CMake options:
 `PIBP_MIMALLOC` cannot be combined with `PIBP_SANITIZE`.  With GCC or Clang the
 build uses `-Wall -Wextra -Wpedantic`, stack protector, format-security checks,
 `_GLIBCXX_ASSERTIONS`, and RELRO/NOW on Unix-like targets.
-`PIBP_FORCE_SCALAR` (or `make FORCE_SCALAR=1`) compiles out the SSE2/AVX2 and
-NEON row-unfilter paths and uses the portable scalar implementation.
+`PIBP_FORCE_SCALAR` (or `make FORCE_SCALAR=1`) compiles out the x86-64
+SSE2/SSSE3/SSE4.1/AVX2/AVX-512 and NEON row-unfilter paths and uses the
+portable scalar implementation.
 
 Make variables:
 
@@ -75,17 +77,26 @@ Make variables:
 | --- | --- | --- |
 | `V` | 0 | Verbose build |
 | `O` | `build` | Build directory |
+| `MUSL_O` | `build-musl` | Zig musl build directory |
+| `MUSL_CLANG_O` | `build-musl-clang` | clang musl build directory |
 | `JOBS` | detected CPUs | Parallel build jobs |
 | `BUILD_TYPE` | `Release` | CMake build type |
 | `DESTDIR` | empty | Install staging directory |
 | `PREFIX` | `$HOME/.local` | Install prefix |
 | `TOOLCHAIN` | empty | CMake toolchain file |
 | `CROSS_COMPILE` | empty | Compiler prefix |
+| `ZIG` | `zig` | Zig executable for the musl build |
+| `CLANG` | `clang` | clang executable for clang-musl builds |
+| `CLANGXX` | `clang++` | clang++ executable for clang-musl builds |
+| `MUSL_CROSS` | empty | musl C++ cross toolchain root (clang) |
+| `MUSL_TRIPLE` | `x86_64-linux-musl` | musl target triple (clang) |
 | `STATIC` | 0 | Fully static executable |
 | `NATIVE` | 0 | `-march=native` |
 | `LTO` | 0 | Link-time optimization |
 | `MIMALLOC` | 0 | mimalloc allocator |
+| `MUSL_MIMALLOC` | 1 | mimalloc for the musl build |
 | `FORCE_SCALAR` | 0 | Disable SIMD row unfiltering |
+| `CMAKE_FLAGS_EXTRA` | empty | Extra CMake arguments |
 
 ## Static glibc build
 
@@ -94,8 +105,8 @@ make STATIC=1
 ```
 
 This passes `-static` (and `-no-pie` for GCC) to the linker.  On glibc it
-produces a portable static executable; on platforms that do not support fully
-static executables the build warns or falls back.
+produces a portable static executable.  On macOS CMake warns and leaves a
+dynamic executable; other targets rely on linker support for `-static`.
 
 ## Static musl with Zig
 
@@ -115,11 +126,11 @@ cmake --build build-musl -j
 ```
 
 `make musl` enables mimalloc by default.  Static musl builds measured with
-Clang and an `x86_64-linux-musl` cross sysroot showed mimalloc reducing
-parallel `piBP` decode time by about 15%, 1024×1024 encoding time by about 11%,
-single-thread Sub time by 5%, medium-image encoding time by about 3%, and
-large-image encoding time by about 1%; it was neutral on the smallest image.
-It costs up to roughly 34 MiB of additional peak RSS.  Disable it with
+Clang 23.1.7 and an `x86_64-linux-musl` cross sysroot showed mimalloc reducing
+parallel `piBP` decode time by about 27%, 1024×1024 encoding time by about 13%,
+large-image encoding time by about 9%, smallest-image time by about 7%,
+single-thread Sub time by about 5%, and medium-image encoding time by about 4%.
+It costs up to roughly 31 MiB of additional peak RSS.  Disable it with
 `make musl MUSL_MIMALLOC=0`.
 
 ## Static musl with clang
@@ -151,19 +162,22 @@ cmake --build build-musl-clang -j
 
 libdeflate handles the paths where the whole input is available:
 
-- single-chunk and `--cutoff` encoding,
+- non-interlaced single-chunk and `--cutoff` encoding,
 - APNG frame compression,
 - `piBP` chunk decompression,
+- buffered decode of small non-interlaced, non-animated PNGs,
 - PNG CRC-32 and zlib Adler-32 checksums.
 
-zlib-ng provides the streaming API used by the independent-chunk compressor
-and streaming PNG decode.  Parallel `piBP` decompression is provided by the
-bundled `include/pidb.h` engine.  On the 551-file sample (4.30 GB raw; all 551
-files encoded), the parallel default encoded in 27.1 s wall time and produced
-733.087 MB.  Forcing a single stream with `--cutoff 131072` took 54.2 s wall
-time with 34% less CPU and produced 722.574 MB, 1.43% smaller.  Across 181
-valid APNG files (13.19 GB raw with frames), encoding took 80.5 s and produced
-1151.521 MB at 163.8 MB/s wall.  Details and per-size results are in
+zlib-ng provides the streaming API used by the independent-chunk compressor,
+by `--interlace` single-stream encoding, and by PNG decode when the small-image
+buffered path is not selected (larger images, interlaced input, and APNG).  Parallel `piBP` decompression is provided
+by the bundled `include/pidb.h` engine.  On the 569-file sample (4.30 GB raw; all 569
+files encoded; measured with pibp 0.7.0), the parallel default encoded in
+17.3 s wall time and produced 808.399 MB.  Forcing a single stream with
+`--cutoff 131072` took 43.8 s wall time with 31% less CPU and produced
+797.358 MB, 1.37% smaller.  Across 181 valid APNG files (13.19 GB raw with
+frames), encoding took 20.4 s and produced 1151.521 MB at 645.4 MB/s wall.
+Details and per-size results are in
 [developer benchmarks](benchmarks-dev.md#compression-backends).
 
 ## mimalloc on glibc

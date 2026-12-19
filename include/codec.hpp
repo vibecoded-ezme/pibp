@@ -40,6 +40,23 @@ public:
                     uint8_t* output,
                     size_t outputSize);
 
+    enum class ZlibStatus
+    {
+        Ok,
+        BadData,
+        InsufficientSpace
+    };
+
+    // Decode a complete zlib-wrapped stream, validating the header and
+    // Adler-32.  Checks that every input byte was consumed and reports the
+    // actual output size so the caller can reject short or trailing data.
+    ZlibStatus decompress_zlib(const uint8_t* input,
+                               size_t inputSize,
+                               uint8_t* output,
+                               size_t outputSize,
+                               size_t& actualInput,
+                               size_t& actualOutput);
+
 private:
     void* handle_{ nullptr };
 };

@@ -42,6 +42,13 @@ initialize_backends()
             (void)decompressor.decompress(emptyStream, sizeof(emptyStream),
                                           &output, 0);
         }
+        {
+            RawCompressor compressor(6);
+            std::vector<uint8_t> output;
+            const uint8_t compressorInput[] = { 0 };
+            compressor.compress(compressorInput, sizeof(compressorInput),
+                                output);
+        }
         // zlib-ng initializes its function table on the first deflate/inflate
         // init call.  Do that once before workers can race on it.
         z_stream stream{};
@@ -59,9 +66,14 @@ write_all(FILE* file, const void* data, size_t size)
 {
     const auto* bytes = static_cast<const uint8_t*>(data);
     while (size != 0) {
+        errno = 0;
         const size_t written = std::fwrite(bytes, 1, size, file);
         if (written == 0) {
-            throw std::runtime_error(std::string("write failed: ") + std::strerror(errno));
+            if (errno != 0) {
+                throw std::runtime_error(std::string("write failed: ")
+                                         + std::strerror(errno));
+            }
+            throw std::runtime_error("write failed");
         }
         bytes += written;
         size -= written;

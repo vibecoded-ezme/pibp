@@ -17,18 +17,39 @@ drops all optional chunks; `--strip LIST` drops the listed chunk types;
 `--keep LIST` keeps only the listed optional chunk types.  PLTE, `tRNS`,
 `acTL`, `fcTL`, `fdAT`, and `piBP` are managed internally and cannot be named
 in these lists.  APNG frames are decoded, unfiltered, and re-encoded with the
-same filter strategy as the default image; `acTL` play count, `fcTL` rectangle,
-delay, dispose, and blend metadata, and frame order are preserved.
+same resolved filter mode as the default image (with `--interlace` and `auto`,
+each image or pass is sampled independently); `acTL` play count, `fcTL`
+rectangle, delay, dispose, and blend metadata, and frame order are preserved.
 
-Non-piBP IDAT is inflated and unfiltered incrementally as the chunks are read;
-only a row block is held.  piBP input is buffered for parallel decoding and its
-IDAT/`piBP` buffers are released before APNG frames.  Parallel piBP decoding is
-delegated to the bundled single-header `include/pidb.h` library (compiled in
-`src/pidb_impl.cpp`): each validated piBP entry becomes a `pidb_block`, and
-pidb schedules the workers while an inflate callback uses libdeflate and
-unfilters each group.  See [`pidb-integration.md`](pidb-integration.md).
-Streamed APNG frames are decoded as soon as their last `fdAT` chunk ends, so
-only one frame's compressed data is alive at a time.
+A small non-piBP, non-interlaced, non-animated PNG whose input file, filtered
+scanlines, and raw raster fit within an 88 MiB combined budget, and whose input
+file is at most 15/16 of the raw raster, buffers its complete IDAT stream,
+inflates it with libdeflate into the filtered buffer, and unfilters the raster
+in place over that storage.  This keeps peak RSS below the small-image target
+of about 100 MiB while using libdeflate's complete-stream decoder; the zlib
+header, Adler-32, exact output size, and consumed input length are all checked.
+Stored or weakly compressed inputs, larger images, and interlaced input fall
+back to streaming zlib-ng decode: non-piBP IDAT data is inflated and unfiltered
+incrementally as chunks arrive, holding a row block (at most 256 KiB plus one
+row) plus the current Adam7 pass buffer for interlaced input.  Compressed `fdAT`
+data is accumulated per frame and queued to the frame-decode pool when the next
+`fcTL` or `IEND` closes the frame.  A trailing piBP chunk is detected from the
+tail of the file; the full chunk-header scan is only used when a candidate is
+present or the IEND tail is malformed.  piBP input
+is buffered for parallel decoding and its IDAT/`piBP` buffers are released
+before APNG frames.  Parallel piBP decoding is delegated to the bundled
+single-header `include/pidb.h` library (compiled in `src/pidb_impl.cpp`): each
+validated piBP entry becomes a `pidb_block`, and pidb schedules the workers while
+an inflate callback uses libdeflate and unfilters each group.  See
+[`pidb-integration.md`](pidb-integration.md).
+
+APNG frames are independent zlib streams, so completed frames are decoded in
+parallel with the requested worker count.  Non-interlaced frames whose
+compressed data is at most 15/16 of the filtered raster use libdeflate in place:
+the filtered scanlines and final raster share one buffer.  Stored, weakly
+compressed, and interlaced frames use the streaming row decoder.  Frame
+decoding uses bounded compressed-input and raw-buffer work budgets, and
+streamed input queues each frame when the next `fcTL` or `IEND` closes it.
 
 Adam7 interlaced input is de-interlaced into a progressive raster and written
 back as a non-interlaced image.  Interlaced APNG frames are de-interlaced the
@@ -46,10 +67,14 @@ chunks:
 
 - Two-byte zlib header (`0x78` plus a level-dependent FLEVEL/FCHECK byte).
 - Raw DEFLATE data for each independent chunk.
-- `Z_SYNC_FLUSH` at the end of every non-final chunk, followed by an empty
-  fixed-Huffman final block.
+- `Z_SYNC_FLUSH` at the end of every non-final chunk (an empty stored block
+  without a final DEFLATE block).
 - `Z_FINISH` for the final chunk.
 - One big-endian Adler-32 trailer over the concatenated filtered bytes.
+
+For independent chunk decoding, an empty fixed-Huffman final block
+(`0x03 0x00`) is appended to each non-final chunk before inflation; the `pidb`
+decode path does this in its per-worker scratch buffer.
 
 Standard PNG decoders read this without any special support.  The private
 `piBP` metadata is not required for decoding.
@@ -94,7 +119,7 @@ can scan the chunk list, find `piBP`, and seek back to the IDAT data.
 `piBP` is validated fail-closed.  The parser requires:
 
 - version 1, flags exactly `0x07`, zero reserved bytes, the expected zlib
-  header/trailer sizes, and a chunk size within the supported range;
+  header/trailer sizes, and a chunk size in the supported 4 KiB–128 MiB range;
 - a chunk count between 2 and 100,000, matching the payload length;
 - exactly one `piBP`, after IDAT and before `IEND`, with no other chunk after
   it;
@@ -123,6 +148,8 @@ concurrent runs:
 | raw pixel data | 512 MiB |
 | filtered scanline data | 512 MiB + 1 MiB filter bytes |
 | compressed IDAT data | 512 MiB |
+| `piBP` target chunk size | 4 KiB–128 MiB |
+| buffered small-image decode budget | 88 MiB combined input file + raw + filtered |
 | input file | 1 GiB |
 | ancillary metadata (excluding `fdAT`) | 128 MiB total, 16 MiB each |
 | compressed APNG frame data | 512 MiB per frame, 512 MiB total |
@@ -131,8 +158,8 @@ concurrent runs:
 | APNG frames | 50,000 |
 | one APNG frame | 256 MiB raw |
 | APNG default image plus frames | 512 MiB raw |
-| parallel piBP decode buffers | 128 MiB total |
-| encoder wave input | 128 MiB per wave |
+| parallel piBP decode buffers | 128 MiB total (one oversized group uses one group-sized buffer) |
+| encoder wave input | 128 MiB per wave (one reused wave buffer) |
 
 Rows cannot be split across independent chunks.  A one-row group may therefore
 exceed the `-b` target and the 128 MiB block budget, up to the filtered scanline
@@ -141,14 +168,24 @@ groups stay within the target plus the fixed merge margin.  Encoded chunk data
 is limited to PNG's 2^31-1 byte maximum, and the writer rejects compressed IDAT
 or APNG frame data that would exceed the reader's limits.  `piBP` stores
 compressed and uncompressed group sizes as 32-bit fields; the writer checks
-both bounds before emitting metadata.
+both bounds before emitting metadata.  An APNG frame's compressed payload is
+accumulated across its `fdAT` chunks until the frame closes.  Payload bytes are
+read directly into the frame vector without a separate chunk staging buffer; a
+multi-chunk frame can still transiently hold the vector's old and new storage
+during capacity growth.  Discarded ancillary chunks (and payloads of
+rejected IEND or critical chunks) are CRC-checked and streamed without
+allocating a payload buffer.
 
 ## I/O and safety
 
 - The input is opened with `O_NOFOLLOW` on POSIX and the opened descriptor is
   checked with `fstat`, so a path swap cannot redirect it through a symlink.
 - The input must be a regular file and is not followed through symlinks.
-- Output paths that are symlinks or non-regular files are refused.
+- Output paths that are symlinks or non-regular files are refused when checked
+  before encoding.  The final atomic rename replaces the directory entry and
+  never writes through a symlink destination; a path created or changed during
+  encoding is still replaced, so the `-f` existence check is advisory under
+  concurrent modification.
 - The input file cannot be replaced by its own output.
 - Output is written to a unique same-directory file created with
   `O_CREAT | O_EXCL`, synced, then atomically renamed into place.  On Windows
@@ -158,7 +195,9 @@ both bounds before emitting metadata.
   entry.
 - Temporary files are removed on handled failures.  A forced termination can
   still leave a same-directory temporary file behind.
-- The writer streams IDAT data and never buffers the complete compressed image.
+- The writer emits IDAT chunks in order from a bounded wave buffer (or the one
+  compressed chunk on the single-chunk path) and does not assemble the complete
+  output file in memory.
 - PNG CRCs and the zlib Adler-32 check detect corruption; they are not an
   authenticity or tamper-detection mechanism.
 
@@ -176,19 +215,27 @@ both bounds before emitting metadata.
   transparency becomes `tRNS` palette entries.  Images with more colors,
   16-bit images, and existing indexed images keep their input format.
   Quantization and general bit-depth reduction are not implemented.
-- Single-chunk/`--cutoff` encoding and APNG frame compression use libdeflate
-  raw DEFLATE; `piBP` chunks are decompressed with libdeflate by the bundled
-  `include/pidb.h` parallel engine, and CRC-32/Adler-32 use libdeflate's
-  checksum routines.  The independent chunk encoder and streaming PNG decode
-  use zlib-ng's streaming API.
-- Row unfiltering uses SSE2/AVX2 on x86-64 and NEON on little-endian AArch64
-  for 8-bit 3- and 4-byte pixels; the scalar fallback covers other formats and
+- Non-interlaced single-chunk/`--cutoff` encoding and APNG frame compression use libdeflate
+  raw DEFLATE; non-default APNG frames are filtered and compressed in parallel
+  with per-worker compressors while the writer emits `fcTL`/`fdAT` in order.
+  Small buffered PNG decodes and `piBP` chunks are decompressed with libdeflate
+  (`piBP` through the bundled `include/pidb.h` parallel engine), and
+  CRC-32/Adler-32 use libdeflate's checksum routines.  The independent chunk
+  encoder, `--interlace` single-stream encoding, and PNG decode when the
+  buffered small-image path is not selected use zlib-ng's streaming API.
+- Row unfiltering is split into `src/unfilter.cpp` (dispatch),
+  `src/unfilter_scalar.cpp` (portable fallback), `src/unfilter_x86.cpp`, and
+  `src/unfilter_neon.cpp`.  On x86-64 it selects v1 SSE2, v2
+  SSSE3/SSE4.1 unrolled pixel kernels, v3 AVX2 (32-byte Up), and v4
+  AVX-512F/BW/VL (64-byte Up) at runtime; v3 and v4 reuse the sequential v2
+  Sub/Average/Paeth kernels.  Little-endian AArch64 uses NEON kernels for
+  3-/4-byte pixels and 16-byte Up.  The scalar fallback covers other formats and
   architectures, with compile-time specializations for 1-, 2-, 3-, and 4-byte
   pixels.  All paths produce identical output.  The `PIBP_FORCE_SCALAR`
-  build option (`make FORCE_SCALAR=1`) disables the SIMD paths.
-- libdeflate's decompressor and checksum CPU dispatch and zlib-ng's function
-  table are warmed on the main thread before worker threads start; their
-  dispatch globals are not safe for concurrent first use.
+  build option (`make FORCE_SCALAR=1`) disables the hardware paths.
+- libdeflate's compressor/decompressor and checksum CPU dispatch and zlib-ng's
+  function table are warmed on the main thread before worker threads start;
+  their dispatch globals are not safe for concurrent first use.
 
 ## Limitations
 

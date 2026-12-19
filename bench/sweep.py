@@ -20,11 +20,16 @@ CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
 
 
 def raw_size(path):
-    data = Path(path).read_bytes()
-    if data[:8] != b"\x89PNG\r\n\x1a\n":
+    with Path(path).open("rb") as handle:
+        data = handle.read(26)
+    if len(data) < 26 or data[:8] != b"\x89PNG\r\n\x1a\n":
         raise ValueError(f"not a PNG: {path}")
     width, height, depth, color = struct.unpack(">IIBB", data[16:26])
-    return width, height, width * height * CHANNELS[color] * depth // 8
+    channels = CHANNELS.get(color)
+    if channels is None:
+        raise ValueError(f"unsupported PNG color type {color}: {path}")
+    row_bytes = (width * channels * depth + 7) // 8
+    return width, height, row_bytes * height
 
 
 def measure(binary, source, args, outdir, repeat):
@@ -43,7 +48,7 @@ def measure(binary, source, args, outdir, repeat):
     return min(samples), statistics.median(samples), output.stat().st_size
 
 
-def report(label, args, size, raw, outdir, binary, source, repeat):
+def report(label, args, raw, outdir, binary, source, repeat):
     best, median, output = measure(binary, source, args, outdir, repeat)
     print(f"| {label} | {best * 1000:.2f} | {median * 1000:.2f} | "
           f"{raw / 1e6 / best:.1f} | {output / 1e6:.3f} | {raw / output:.3f} |")
@@ -72,22 +77,22 @@ def main():
         if args.mode == "b":
             for chunk in (32, 64, 128, 256, 512, 1024, 2048, 4096):
                 report(f"-b {chunk}", ["-b", str(chunk), "-l", str(args.level),
-                                       "-p", "0", "-f"], 0, raw, outdir, binary,
+                                       "-p", "0", "-f"], raw, outdir, binary,
                        image, args.reps)
         elif args.mode == "cutoff":
             report("one-shot", ["--cutoff", "131072", "-l", str(args.level),
-                                "-p", "0", "-f"], 0, raw, outdir, binary,
+                                "-p", "0", "-f"], raw, outdir, binary,
                    image, args.reps)
             report("chunked, 1T", ["-b", "64", "--cutoff", "0", "-l",
-                                   str(args.level), "-p", "1", "-f"], 0, raw,
+                                   str(args.level), "-p", "1", "-f"], raw,
                    outdir, binary, image, args.reps)
             report("chunked, auto", ["-b", "64", "--cutoff", "0", "-l",
-                                     str(args.level), "-p", "0", "-f"], 0, raw,
+                                     str(args.level), "-p", "0", "-f"], raw,
                    outdir, binary, image, args.reps)
         else:
             for threads in args.threads.split(","):
                 report(f"-p {threads}", ["-b", "128", "-l", str(args.level),
-                                         "-p", threads, "-f"], 0, raw, outdir,
+                                         "-p", threads, "-f"], raw, outdir,
                        binary, image, args.reps)
     return 0
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.17)
-project(pibp VERSION 0.6.0 LANGUAGES C CXX)
+project(pibp VERSION 0.7.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -15,6 +15,11 @@ option(PIBP_LTO "Enable interprocedural optimization" OFF)
 option(PIBP_SANITIZE "Enable AddressSanitizer/UBSan" OFF)
 option(PIBP_MIMALLOC "Use mimalloc as the process allocator" OFF)
 option(PIBP_FORCE_SCALAR "Disable SIMD row unfiltering" OFF)
+
+if(MSVC AND PIBP_STATIC)
+  # Static CRT for pibp and all fetched static libraries.
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 
 if(PIBP_MIMALLOC AND PIBP_SANITIZE)
   message(FATAL_ERROR "pibp: PIBP_MIMALLOC cannot be combined with sanitizers")
@@ -104,7 +109,11 @@ add_executable(pibp
   src/codec.cpp
   src/pidb_impl.cpp
   src/png_read.cpp
-  src/png_write.cpp)
+  src/png_write.cpp
+  src/unfilter.cpp
+  src/unfilter_scalar.cpp
+  src/unfilter_x86.cpp
+  src/unfilter_neon.cpp)
 
 target_include_directories(pibp PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -131,7 +140,7 @@ endif()
 
 if(PIBP_STATIC)
   if(MSVC)
-    # handled by the MSVC runtime setting below
+    # CMAKE_MSVC_RUNTIME_LIBRARY above selects the static runtime.
   elseif(WIN32)
     target_link_options(pibp PRIVATE -static -static-libgcc -static-libstdc++)
   elseif(APPLE)

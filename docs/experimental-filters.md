@@ -13,7 +13,7 @@ to `0-13` and includes all four.
 The remaining selectors documented below were implemented and benchmarked but
 did not make the cut.  They are no longer available in the CLI; their
 definitions and measurements are kept for reference.  The measurements in this
-document are historical (pibp 0.3.0); current numbers for the four shipped
+document are historical (pibp 0.3.0); newer measurements for the four shipped
 selectors are in [`benchmarks-dev.md`](benchmarks-dev.md).
 
 ## Names
@@ -40,9 +40,11 @@ Rejected names (`zerocount`, `meansquare`, `tripleentropy`, `minmax`,
 - Residual bytes are interpreted as signed `int8` for all statistics.
 - Every candidate filter is applied to the whole scanline before scoring.
 - The lowest filter index wins ties, so results are deterministic.
-- The first row of every chunk uses only `None` or `Sub`, because chunks are
-  decoded independently and the first row has no previous row in that stream.
-  Interior rows evaluate all five filters.
+- For the default image's independent chunks, the first row of every chunk uses
+  only `None` or `Sub`, because chunks are decoded independently and the first
+  row has no previous row in that stream.  Interior rows evaluate all five
+  filters; APNG frames and Adam7 pass rows also evaluate all five filters, with
+  a missing previous row treated as zero.
 - Statistics are computed with integer arithmetic.  Entropy-like scores use
   the same `ilog2i(c)` approximation as the existing `entropy` and `bigent`
   strategies:
@@ -96,15 +98,16 @@ score.  The cost is one sort per candidate plus linear passes, O(5n log n).
 `lz77` hashes each 3-byte sequence into a 65,536-entry table of last positions,
 extends matches up to DEFLATE's 258-byte maximum within its 32 KiB window, and
 scores the number of bytes covered by matches.  It is a single linear pass per
-candidate, O(5n), with a 256 KiB scratch table per worker.  It estimates match
-coverage only; it does not model Huffman coding or block overhead.
+candidate, O(5n), with a 512 KiB generation-stamped hash head per worker
+(65,536 `uint64` generation/position entries).  It estimates match coverage
+only; it does not model Huffman coding or block overhead.
 
 `lz77entropy` keeps the same greedy matcher but scores the estimated coding
 cost instead of coverage: it accumulates the literal/length and distance
 symbol histograms, adds the length/distance extra bits, and estimates the
-symbol entropy with the same `ilog2i` proxy.  It uses a generation-stamped hash
-head (no per-row clearing) and one candidate per hash.  The result is
-`S(literal/length) + S(distance) + extra bits`, minimized.
+symbol entropy with the same `ilog2i` proxy.  It shares the same
+generation-stamped hash head (no per-row clearing) and one candidate per hash.
+The result is `S(literal/length) + S(distance) + extra bits`, minimized.
 
 ## Benchmark
 
@@ -220,10 +223,10 @@ Percent above the per-image best existing strategy, summed per category.
 - Most experimental selectors do not beat the per-image best existing strategy.
   `lz77entropy` is the exception: in these 0.3.0 measurements it is 0.037%
   below the per-image oracle on the 13-image suite and 0.237% above it on the
-  298-file sample, where it is better than `brute` at lower CPU.  Under 0.6.0
-  on the current 551-file sample, `brute` is slightly closer to the oracle
-  (+0.691%) than `lz77entropy` (+0.696%), while `lz77entropy` remains closest
-  on the 13-image suite (+0.024%).
+  298-file sample, where it is better than `brute` at lower CPU.  On the
+  current 0.7.0 569-file sample, `brute` is slightly closer to the oracle
+  (+0.674%) than `lz77entropy` (+0.753%), while `lz77entropy` remains closest
+  on the 13-image suite (+0.024%); see developer benchmarks.
 - A second round of `lz77entropy` refinements (joint length/distance entropy,
   fixed and approximate dynamic Huffman costs, block entropy, match-length
   thresholds, cost-based acceptance, and a combined score) did not improve

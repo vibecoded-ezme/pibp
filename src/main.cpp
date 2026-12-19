@@ -3,7 +3,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -45,77 +44,83 @@ struct CliOptions
 };
 
 void
-usage()
+usage(bool verbose)
 {
-    std::fputs(
-        "pibp " PIBP_VERSION " - parallel independent blocks for PNG\n"
-        "\n"
-        "Usage:\n"
-        "  pibp [options] INPUT.png OUTPUT.png\n"
-        "\n"
-        "Options:\n"
-        "  -b N           Target uncompressed chunk size in KiB (default 128)\n"
-        "  -p N           Worker threads for encoding and decoding\n"
-        "                 (0 = all logical CPUs, default)\n"
-        "  -l N           Compression level 0..9 (default 6)\n"
-        "      --cutoff N Single-shot threshold in KiB (default: same as -b;\n"
-        "                 0 always uses the independent-chunk path)\n"
-        "      --filter LIST Row filters in oxipng order 0-9, comma-separated:\n"
-        "                     0 none, 1 sub, 2 up, 3 average, 4 paeth,\n"
-        "                     5 minsum, 6 entropy, 7 bigrams, 8 bigent, 9 brute\n"
-        "                     pibp extras: 10 runlength, 11 conditionalentropy,\n"
-        "                     12 lz77, 13 lz77entropy\n"
-        "                     Names and ranges such as 0-13 are accepted;\n"
-        "                     all = 0-13, fast = 0,13, good = 0,8,9,13.\n"
-        "                     auto searches the six fast strategies.  With\n"
-        "                     --interlace it selects one per Adam7 pass.\n"
-        "                     Several filters are all encoded and the\n"
-        "                     smallest output wins.\n"
-        "                 Default: auto\n"
-        "  -o FILE        Output path (alternative to positional OUTPUT)\n"
-        "  -f             Overwrite an existing output file\n"
-        "  -v             Print chunk, decode, and size information\n"
-        "      --interlace Write an Adam7-interlaced PNG (testing aid; uses\n"
-        "                 one stream and omits piBP)\n"
-        "      --strip-safe Strip all unneeded chunks except the standard\n"
-        "                 color chunks cHRM,gAMA,iCCP,sBIT,sRGB,cICP\n"
-        "      --strip-all  Strip all unneeded chunks\n"
-        "      --strip LIST Strip chunks listed in a comma-separated list\n"
-        "      --keep LIST  Keep only chunks listed in a comma-separated list\n"
-        "      --no-palette Keep 8-bit truecolor images as truecolor instead\n"
-        "                 of converting images with 256 or fewer colors to\n"
-        "                 an indexed palette\n"
-        "      --print-diff Print signed output size change from input,\n"
-        "                 e.g. -0.1%, +5.0%\n"
-        "  -h, --help     Show this help\n"
-        "  -V, --version  Show the version\n"
-        "\n"
-        "INPUT may be a PNG or APNG.  Adam7 interlaced images and APNG frames\n"
-        "are de-interlaced.  Pixel data is re-filtered and recompressed.\n"
-        "By default safe-to-copy ancillary chunks and the standard color chunks\n"
-        "cHRM, gAMA, iCCP, sBIT, sRGB, and cICP are preserved; other unsafe-to-\n"
-        "copy chunks are dropped unless explicitly kept with --keep.  PLTE,\n"
-        "tRNS, APNG chunks, and piBP layout are handled internally and always\n"
-        "preserved.  Images with more than one chunk carry a private piBP chunk\n"
-        "describing the chunk layout.  Input that already carries piBP is\n"
-        "decoded chunk by chunk using the same worker count as the encoder.\n",
-        stdout);
-}
+    static constexpr char SHORT_HELP[] = R"HELP(
+Usage:
+  pibp [options] INPUT.png OUTPUT.png
 
-bool
-parse_u64(const char* text, uint64_t& value)
-{
-    if (text == nullptr || *text == '\0' || *text == '-') {
-        return false;
-    }
-    char* end = nullptr;
-    errno = 0;
-    const unsigned long long parsed = std::strtoull(text, &end, 10);
-    if (errno != 0 || end == text || *end != '\0') {
-        return false;
-    }
-    value = static_cast<uint64_t>(parsed);
-    return true;
+Options:
+  -b N               Target uncompressed chunk size in KiB (default 128,
+                     4..131072; alias --block-size)
+  -p N               Worker threads for encoding and decoding
+                     (0 = all logical CPUs, max 64, default; alias --threads)
+  -l N               Compression level 0..9 (default 6; alias --level)
+  -o FILE            Output path (alternative to positional OUTPUT)
+  -f, --force        Overwrite an existing output file
+  -v, --verbose      Print chunk, decode, and size information
+  -h, --help         Show this help
+                     Pass --verbose to display expanded information.
+  -V, --version      Show the version
+  -0..-9             Shorthand for -l 0..9
+)HELP";
+    static constexpr char VERBOSE_HELP[] = R"HELP(
+Usage:
+  pibp [options] INPUT.png OUTPUT.png
+
+Options:
+  -b N               Target uncompressed chunk size in KiB (default 128,
+                     4..131072; alias --block-size)
+  -p N               Worker threads for encoding and decoding
+                     (0 = all logical CPUs, max 64, default; alias --threads)
+  -l N               Compression level 0..9 (default 6; alias --level)
+  -o FILE            Output path (alternative to positional OUTPUT)
+  -f, --force        Overwrite an existing output file
+  -v, --verbose      Print chunk, decode, and size information
+  -h, --help         Show this help
+                     Pass --verbose to display expanded information.
+  -V, --version      Show the version
+  -0..-9             Shorthand for -l 0..9
+      --cutoff N     Single-shot threshold in KiB (0..131072; default:
+                     same as -b; 0 always uses the independent-chunk path)
+      --filter LIST  Row filters, comma separated:
+                     0 none, 1 sub, 2 up, 3 average, 4 paeth
+                     oxipng heuristics are also accepted:
+                     5 minsum (alias adaptive), 6 entropy, 7 bigrams,
+                     8 bigent, 9 brute
+                     pibp extras:
+                     10 runlength, 11 conditionalentropy,
+                     12 lz77, 13 lz77entropy
+                     Names and ranges such as 0-13 are accepted;
+                     all = 0-13, fast = 0,13, good = 0,8,9,13
+                     auto searches 0-5, default.
+                     With --interlace it selects one per Adam7 pass.
+                     Several filters are all encoded and the smallest
+                     output wins
+      --interlace    Write an Adam7-interlaced PNG
+      --strip LIST   Strip chunks listed in a comma-separated list
+      --keep LIST    Keep only chunks listed in a comma-separated list
+      --strip-safe   Strip all unneeded chunks except the standard
+                     color chunks cHRM,gAMA,iCCP,sBIT,sRGB,cICP
+      --strip-all    Strip all unneeded chunks
+      --no-palette   Keep 8-bit truecolor images as truecolor instead of
+                     converting images with 256 or fewer colors to an
+                     indexed palette
+      --print-diff   Print signed output size change from input,
+                     e.g. -0.1%, +5.0%
+
+INPUT may be a PNG or APNG.  Adam7 interlaced images and APNG frames
+are de-interlaced.  Pixel data is re-filtered and recompressed.
+By default safe-to-copy ancillary chunks and the standard color chunks
+cHRM, gAMA, iCCP, sBIT, sRGB, and cICP are preserved; other unsafe-to-
+copy chunks are dropped unless explicitly kept with --keep.  PLTE,
+tRNS, APNG chunks, and piBP layout are handled internally and always
+preserved.  Images with more than one chunk carry a private piBP chunk
+describing the chunk layout.  Input that already carries piBP is
+decoded chunk by chunk using the same worker count as the encoder.
+)HELP";
+    std::printf("pibp %s - Parallel Independent Blocks for PNG\n%s",
+                PIBP_VERSION, verbose ? VERBOSE_HELP : SHORT_HELP);
 }
 
 bool
@@ -129,6 +134,22 @@ all_digits(const std::string& text)
             return false;
         }
     }
+    return true;
+}
+
+bool
+parse_u64(const char* text, uint64_t& value)
+{
+    if (text == nullptr || !all_digits(text)) {
+        return false;
+    }
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long parsed = std::strtoull(text, &end, 10);
+    if (errno != 0 || end == text || *end != '\0') {
+        return false;
+    }
+    value = static_cast<uint64_t>(parsed);
     return true;
 }
 
@@ -366,9 +387,9 @@ parse_options(int argc, char** argv, CliOptions& options)
                 return false;
             }
             uint64_t value = 0;
-            if (!parse_u64(argv[index], value) || value == 0
+            if (!parse_u64(argv[index], value) || value < 4
                 || value > (128ULL << 10)) {
-                std::fprintf(stderr, "pibp: -b must be 1..131072 KiB\n");
+                std::fprintf(stderr, "pibp: -b must be 4..131072 KiB\n");
                 return false;
             }
             options.encode.chunkSize = static_cast<size_t>(value) * 1024U;
@@ -398,7 +419,8 @@ parse_options(int argc, char** argv, CliOptions& options)
                 std::fprintf(stderr, "pibp: -p needs a non-negative integer\n");
                 return false;
             }
-            options.encode.threads = static_cast<size_t>(std::min<uint64_t>(value, 64));
+            options.encode.threads = static_cast<size_t>(
+                std::min<uint64_t>(value, pibp::MAX_THREADS));
             continue;
         }
         if (!endOfOptions && (arg == "-l" || arg == "--level")) {
@@ -439,7 +461,7 @@ parse_options(int argc, char** argv, CliOptions& options)
             options.output = argv[index];
             continue;
         }
-        if (!endOfOptions && arg == "-f") {
+        if (!endOfOptions && (arg == "-f" || arg == "--force")) {
             options.force = true;
             continue;
         }
@@ -535,7 +557,7 @@ main(int argc, char** argv)
         return 2;
     }
     if (options.help) {
-        usage();
+        usage(options.encode.verbose);
         return 0;
     }
     if (options.version) {
@@ -611,19 +633,17 @@ main(int argc, char** argv)
                 throw std::runtime_error("cannot inspect output size: "
                                          + outputSizeError.message());
             }
-            const double difference = inputBytes == 0
-                ? 0.0
-                : (static_cast<double>(outputBytes)
-                   - static_cast<double>(inputBytes))
-                    / static_cast<double>(inputBytes) * 100.0;
-            char formatted[64];
-            std::snprintf(formatted, sizeof(formatted), "%+.1f%%",
-                          difference);
-            if (outputBytes == inputBytes
-                || std::strcmp(formatted, "+0.0%") == 0
-                || std::strcmp(formatted, "-0.0%") == 0) {
-                std::puts("0.00%");
+            if (outputBytes == inputBytes) {
+                std::puts("0.0%");
             } else {
+                const double difference = inputBytes == 0
+                    ? 0.0
+                    : (static_cast<double>(outputBytes)
+                       - static_cast<double>(inputBytes))
+                        / static_cast<double>(inputBytes) * 100.0;
+                char formatted[64];
+                std::snprintf(formatted, sizeof(formatted), "%+.1f%%",
+                              difference);
                 std::puts(formatted);
             }
         }

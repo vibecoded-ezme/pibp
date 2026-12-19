@@ -24,6 +24,10 @@ constexpr uint32_t MAX_IMAGE_DIMENSION = 1000000U;
 constexpr uint32_t MAX_PNG_CHUNK_BYTES = 0x7FFFFFFFU;
 constexpr uint64_t MAX_RAW_BYTES = 512ULL * 1024 * 1024;
 constexpr uint64_t MAX_FILTERED_BYTES = MAX_RAW_BYTES + 1024ULL * 1024;
+// Buffered generic-PNG decode is used only when the complete compressed
+// stream, filtered raster and raw raster fit in this budget; this keeps peak
+// RSS below roughly 100 MiB while using libdeflate for small images.
+constexpr uint64_t MAX_BUFFERED_DECODE_BYTES = 88ULL * 1024 * 1024;
 constexpr uint64_t MAX_COMPRESSED_BYTES = 512ULL * 1024 * 1024;
 constexpr uint64_t MAX_APNG_FRAME_BYTES = 256ULL * 1024 * 1024;
 // Total compressed bytes accepted across all APNG frames.  This is separate
@@ -35,7 +39,7 @@ constexpr uint64_t MAX_ANCILLARY_CHUNK = 16ULL * 1024 * 1024;
 constexpr size_t MAX_PNG_CHUNKS = 100000;
 constexpr size_t MAX_PIBP_ENTRIES = 100000;
 constexpr uint32_t MAX_ANIMATION_FRAMES = 50000;
-constexpr size_t MAX_BLOCK_BYTES = 128U * 1024U * 1024U;
+constexpr size_t MAX_BLOCK_BYTES = 128ULL * 1024U * 1024U;
 // The encoder merges a trailing row group smaller than this into its
 // predecessor, so a decoder must accept a group this much larger than the
 // requested chunk size.

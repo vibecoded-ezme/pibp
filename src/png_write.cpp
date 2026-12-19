@@ -6,8 +6,11 @@
 #include <cerrno>
 #include <condition_variable>
 #include <cstring>
+#include <exception>
+#include <initializer_list>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -40,10 +43,10 @@ namespace
 constexpr size_t MAX_CHUNK = MAX_BLOCK_BYTES;
 // Split compressed APNG frame data so each fdAT chunk stays below the
 // ancillary chunk limits used by older readers.
-constexpr size_t MAX_FDAT_CHUNK = 8U * 1024U * 1024U;
-// Two compressed waves are kept in flight; bound their combined input size so
-// a very large -b does not allocate several images worth of buffers.
-constexpr size_t MAX_WAVE_BYTES = 128U * 1024U * 1024U;
+constexpr size_t MAX_FDAT_CHUNK = 8ULL * 1024U * 1024U;
+// One compressed wave is held at a time; bound its input size so a very
+// large -b does not allocate a full image's worth of filtered buffers.
+constexpr size_t MAX_WAVE_BYTES = 128ULL * 1024U * 1024U;
 std::atomic<uint64_t> TEMP_COUNTER{ 0 };
 constexpr std::array<uint8_t, 8> PNG_SIGNATURE{
     0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A
@@ -70,24 +73,45 @@ struct PibpEntry
     uint32_t uncompressedSize{ 0 };
 };
 
-void
-write_chunk(FILE* out, const char type[4], const uint8_t* data, size_t size)
+struct ChunkPart
 {
-    if (size > MAX_PNG_CHUNK_BYTES) {
-        throw std::runtime_error("PNG chunk is too large");
+    const uint8_t* data{ nullptr };
+    size_t size{ 0 };
+};
+
+void
+write_chunk_parts(FILE* out,
+                  const char type[4],
+                  std::initializer_list<ChunkPart> parts)
+{
+    size_t total = 0;
+    for (const ChunkPart& part : parts) {
+        if (part.size > MAX_PNG_CHUNK_BYTES - total) {
+            throw std::runtime_error("PNG chunk is too large");
+        }
+        total += part.size;
     }
     uint8_t header[8];
-    store_be32(header, static_cast<uint32_t>(size));
+    store_be32(header, static_cast<uint32_t>(total));
     std::memcpy(header + 4, type, 4);
     write_all(out, header, sizeof(header));
-    if (size != 0) {
-        write_all(out, data, size);
-    }
     uint32_t crc = crc32_bytes(0, type, 4);
-    crc = crc32_bytes(crc, data, size);
+    for (const ChunkPart& part : parts) {
+        if (part.size == 0) {
+            continue;
+        }
+        write_all(out, part.data, part.size);
+        crc = crc32_bytes(crc, part.data, part.size);
+    }
     uint8_t trailer[4];
     store_be32(trailer, crc);
     write_all(out, trailer, sizeof(trailer));
+}
+
+void
+write_chunk(FILE* out, const char type[4], const uint8_t* data, size_t size)
+{
+    write_chunk_parts(out, type, { { data, size } });
 }
 
 void
@@ -119,14 +143,20 @@ bytes_per_pixel(const Image& image)
 uint8_t
 paeth(uint8_t a, uint8_t b, uint8_t c)
 {
-    const int p = static_cast<int>(a) + static_cast<int>(b) - static_cast<int>(c);
-    const int pa = p >= static_cast<int>(a) ? p - static_cast<int>(a) : static_cast<int>(a) - p;
-    const int pb = p >= static_cast<int>(b) ? p - static_cast<int>(b) : static_cast<int>(b) - p;
-    const int pc = p >= static_cast<int>(c) ? p - static_cast<int>(c) : static_cast<int>(c) - p;
-    if (pa <= pb && pa <= pc) {
-        return a;
-    }
-    return pb <= pc ? b : c;
+    const int ac = static_cast<int>(a) - static_cast<int>(c);
+    const int bc = static_cast<int>(b) - static_cast<int>(c);
+    const int pa = bc < 0 ? -bc : bc;
+    const int pb = ac < 0 ? -ac : ac;
+    const int pcSum = ac + bc;
+    const int pc = pcSum < 0 ? -pcSum : pcSum;
+    const int smallest = pa < pb ? (pa < pc ? pa : pc)
+                                 : (pb < pc ? pb : pc);
+    const uint32_t pickB = static_cast<uint32_t>(-(pb == smallest));
+    const uint32_t pickA = static_cast<uint32_t>(-(pa == smallest));
+    uint32_t result = c;
+    result = (static_cast<uint32_t>(b) & pickB) | (result & ~pickB);
+    result = (static_cast<uint32_t>(a) & pickA) | (result & ~pickA);
+    return static_cast<uint8_t>(result);
 }
 
 // oxipng's Brute strategy: each row is scored by compressing it together with
@@ -134,14 +164,21 @@ paeth(uint8_t a, uint8_t b, uint8_t c)
 constexpr int BRUTE_LINES = 3;
 constexpr int BRUTE_LEVEL = 1;
 
-uint64_t
-absolute_byte(uint8_t value)
+// Branchless 8-bit signed magnitude (libpng's MSAD cost).  Keeping this
+// arithmetic free of branches lets the row loops vectorize.
+inline uint32_t
+absolute_byte(uint32_t value)
 {
-    return value < 128 ? value : 256U - value;
+    value &= 0xFFU;
+    const uint32_t sign = value >> 7U;
+    return ((value ^ (0U - sign)) + sign) & 0xFFU;
 }
 
-// Evaluate all five filters in one pass and return the one with the smallest
-// sum of absolute signed differences (libpng's MSAD heuristic).
+// Evaluate the candidate filters in one pass and return the one with the
+// smallest sum of absolute signed differences (libpng's MSAD heuristic).
+// `maxFilter` is 1 at an independent chunk boundary (None/Sub only) and 4 on
+// interior rows (all five filters).  Splitting the short pixel prefix from the
+// full-row loops keeps the hot path branchless.
 uint8_t
 choose_min_sum_filter(const uint8_t* row,
                       const uint8_t* previous,
@@ -150,22 +187,63 @@ choose_min_sum_filter(const uint8_t* row,
                       uint8_t maxFilter)
 {
     uint64_t costs[5] = { 0, 0, 0, 0, 0 };
-    for (size_t x = 0; x < rowBytes; ++x) {
-        const uint8_t left = x >= bpp ? row[x - bpp] : 0;
-        const uint8_t up = previous != nullptr ? previous[x] : 0;
-        costs[0] += absolute_byte(row[x]);
-        costs[1] += absolute_byte(static_cast<uint8_t>(row[x] - left));
-        if (maxFilter >= 2) {
-            costs[2] += absolute_byte(static_cast<uint8_t>(row[x] - up));
-            const uint8_t average = static_cast<uint8_t>(
-                (static_cast<unsigned>(left) + static_cast<unsigned>(up)) / 2U);
-            costs[3] += absolute_byte(static_cast<uint8_t>(row[x] - average));
+    const size_t prefix = std::min(bpp, rowBytes);
+    if (maxFilter == 1) {
+        for (size_t x = 0; x < prefix; ++x) {
+            const uint32_t value = row[x];
+            costs[0] += absolute_byte(value);
+            costs[1] += absolute_byte(value);
         }
-        if (maxFilter >= 4) {
-            const uint8_t upLeft = (previous != nullptr && x >= bpp)
-                ? previous[x - bpp] : 0;
-            costs[4] += absolute_byte(
-                static_cast<uint8_t>(row[x] - paeth(left, up, upLeft)));
+        for (size_t x = prefix; x < rowBytes; ++x) {
+            const uint32_t value = row[x];
+            const uint32_t left = row[x - bpp];
+            costs[0] += absolute_byte(value);
+            costs[1] += absolute_byte(value - left);
+        }
+    } else if (previous != nullptr) {
+        for (size_t x = 0; x < prefix; ++x) {
+            const uint32_t value = row[x];
+            const uint32_t up = previous[x];
+            const uint32_t sub = absolute_byte(value);
+            costs[0] += sub;
+            costs[1] += sub;
+            costs[2] += absolute_byte(value - up);
+            costs[3] += absolute_byte(value - (up / 2U));
+            costs[4] += absolute_byte(value - up);
+        }
+        for (size_t x = prefix; x < rowBytes; ++x) {
+            const uint32_t value = row[x];
+            const uint32_t left = row[x - bpp];
+            const uint32_t up = previous[x];
+            costs[0] += absolute_byte(value);
+            costs[1] += absolute_byte(value - left);
+            costs[2] += absolute_byte(value - up);
+            costs[3] += absolute_byte(value - ((left + up) / 2U));
+            const uint32_t upLeft = previous[x - bpp];
+            const uint8_t predictor = paeth(
+                static_cast<uint8_t>(left), static_cast<uint8_t>(up),
+                static_cast<uint8_t>(upLeft));
+            costs[4] += absolute_byte(value - predictor);
+        }
+    } else {
+        for (size_t x = 0; x < prefix; ++x) {
+            const uint32_t value = row[x];
+            const uint32_t sub = absolute_byte(value);
+            costs[0] += sub;
+            costs[1] += sub;
+            costs[2] += sub;
+            costs[3] += sub;
+            costs[4] += sub;
+        }
+        for (size_t x = prefix; x < rowBytes; ++x) {
+            const uint32_t value = row[x];
+            const uint32_t left = row[x - bpp];
+            const uint32_t sub = absolute_byte(value - left);
+            costs[0] += absolute_byte(value);
+            costs[1] += sub;
+            costs[2] += absolute_byte(value);
+            costs[3] += absolute_byte(value - (left / 2U));
+            costs[4] += sub;
         }
     }
     uint8_t best = 0;
@@ -200,15 +278,13 @@ struct FilterScratch
 {
     // Allocate once per worker and reuse across row groups.  The generation
     // tags make the large tables valid without clearing them between rows.
-    void prepare(size_t lineSize_)
+    void prepare(size_t lineSize)
     {
-        lineSize = lineSize_;
-        if (line.size() != lineSize_) {
-            line.resize(lineSize_);
+        if (line.size() != lineSize) {
+            line.resize(lineSize);
         }
     }
 
-    size_t lineSize{ 0 };
     std::vector<uint8_t> line;
     std::vector<uint32_t> seen;
     std::vector<uint32_t> counts;
@@ -502,6 +578,9 @@ apply_filter(uint8_t* dst,
     }
 }
 
+// Evaluate the candidate filters' byte histograms (oxipng's entropy
+// heuristic).  `maxFilter` is 1 at an independent chunk boundary (None/Sub
+// only) and 4 on interior rows (all five filters).
 uint8_t
 choose_entropy_filter(const uint8_t* row,
                       const uint8_t* previous,
@@ -510,22 +589,64 @@ choose_entropy_filter(const uint8_t* row,
                       uint8_t maxFilter)
 {
     std::array<std::array<uint32_t, 256>, 5> histograms{};
-    for (size_t x = 0; x < rowBytes; ++x) {
-        const uint8_t left = x >= bpp ? row[x - bpp] : 0;
-        const uint8_t up = previous != nullptr ? previous[x] : 0;
-        ++histograms[0][row[x]];
-        ++histograms[1][static_cast<uint8_t>(row[x] - left)];
-        if (maxFilter >= 2) {
-            ++histograms[2][static_cast<uint8_t>(row[x] - up)];
-            const uint8_t average = static_cast<uint8_t>(
-                (static_cast<unsigned>(left) + static_cast<unsigned>(up)) / 2U);
-            ++histograms[3][static_cast<uint8_t>(row[x] - average)];
+    // Split the pixel prefix and full-row cases to remove per-byte branches
+    // from this histogram loop.
+    const size_t prefix = std::min(bpp, rowBytes);
+    if (maxFilter == 1) {
+        for (size_t x = 0; x < prefix; ++x) {
+            const uint8_t value = row[x];
+            ++histograms[0][value];
+            ++histograms[1][value];
         }
-        if (maxFilter >= 4) {
-            const uint8_t upLeft = (previous != nullptr && x >= bpp)
-                ? previous[x - bpp] : 0;
+        for (size_t x = prefix; x < rowBytes; ++x) {
+            const uint8_t value = row[x];
+            ++histograms[0][value];
+            ++histograms[1][static_cast<uint8_t>(value - row[x - bpp])];
+        }
+    } else if (previous != nullptr) {
+        for (size_t x = 0; x < prefix; ++x) {
+            const uint8_t value = row[x];
+            const uint8_t up = previous[x];
+            const uint8_t upSub = static_cast<uint8_t>(value - up);
+            ++histograms[0][value];
+            ++histograms[1][value];
+            ++histograms[2][upSub];
+            ++histograms[3][static_cast<uint8_t>(value - (up / 2U))];
+            ++histograms[4][upSub];
+        }
+        for (size_t x = prefix; x < rowBytes; ++x) {
+            const uint8_t value = row[x];
+            const uint8_t left = row[x - bpp];
+            const uint8_t up = previous[x];
+            ++histograms[0][value];
+            ++histograms[1][static_cast<uint8_t>(value - left)];
+            ++histograms[2][static_cast<uint8_t>(value - up)];
+            const uint8_t average = static_cast<uint8_t>(
+                (static_cast<unsigned>(left)
+                 + static_cast<unsigned>(up)) / 2U);
+            ++histograms[3][static_cast<uint8_t>(value - average)];
+            const uint8_t upLeft = previous[x - bpp];
             ++histograms[4][static_cast<uint8_t>(
-                row[x] - paeth(left, up, upLeft))];
+                value - paeth(left, up, upLeft))];
+        }
+    } else {
+        for (size_t x = 0; x < prefix; ++x) {
+            const uint8_t value = row[x];
+            ++histograms[0][value];
+            ++histograms[1][value];
+            ++histograms[2][value];
+            ++histograms[3][value];
+            ++histograms[4][value];
+        }
+        for (size_t x = prefix; x < rowBytes; ++x) {
+            const uint8_t value = row[x];
+            const uint8_t left = row[x - bpp];
+            const uint8_t sub = static_cast<uint8_t>(value - left);
+            ++histograms[0][value];
+            ++histograms[1][sub];
+            ++histograms[2][value];
+            ++histograms[3][static_cast<uint8_t>(value - (left / 2U))];
+            ++histograms[4][sub];
         }
     }
     uint8_t best = 0;
@@ -550,13 +671,14 @@ choose_bigram_filter(const uint8_t* row,
                      FilterScratch& scratch)
 {
     const bool lowerIsBetter = mode == FILTER_BIGRAMS;
+    const size_t lineSize = rowBytes + 1;
     uint8_t best = 0;
     uint64_t bestScore = 0;
     for (uint8_t filter = 0; filter <= maxFilter; ++filter) {
         apply_filter(scratch.line.data(), filter, row, previous, rowBytes, bpp);
         const uint64_t score = lowerIsBetter
-            ? score_bigrams(scratch.line.data(), scratch.lineSize, scratch)
-            : score_bigent(scratch.line.data(), scratch.lineSize, scratch);
+            ? score_bigrams(scratch.line.data(), lineSize, scratch)
+            : score_bigent(scratch.line.data(), lineSize, scratch);
         if (filter == 0 || (lowerIsBetter ? score < bestScore : score > bestScore)) {
             best = filter;
             bestScore = score;
@@ -1246,8 +1368,8 @@ compress_stream(z_stream& zs,
     if (size > std::numeric_limits<uInt>::max()) {
         throw std::runtime_error("filtered segment is too large");
     }
-    if (output.size() < 64U * 1024U) {
-        output.resize(64U * 1024U);
+    if (output.size() < 64ULL * 1024U) {
+        output.resize(64ULL * 1024U);
     }
     zs.next_in = const_cast<Bytef*>(data);
     zs.avail_in = static_cast<uInt>(size);
@@ -1334,7 +1456,7 @@ select_filter(const Image& image,
     for (const RowGroup& group : groups) {
         total += group.filteredSize;
     }
-    if (total < 64U * 1024U || image.height == 0) {
+    if (total < 64ULL * 1024U || image.height == 0) {
         return FILTER_SUB;
     }
 
@@ -1342,8 +1464,8 @@ select_filter(const Image& image,
         FILTER_NONE, FILTER_SUB, FILTER_UP, FILTER_AVERAGE, FILTER_PAETH,
         FILTER_MIN_SUM
     };
-    constexpr size_t SAMPLE_MAX = 256U * 1024U;
-    constexpr size_t SAMPLE_MIN = 64U * 1024U;
+    constexpr size_t SAMPLE_MAX = 256ULL * 1024U;
+    constexpr size_t SAMPLE_MIN = 64ULL * 1024U;
 
     const size_t stride = image.rowBytes + 1;
     if (stride > SAMPLE_MAX) {
@@ -1423,9 +1545,9 @@ select_filter(const Image& image,
 
     const size_t bpp = bytes_per_pixel(image);
     int sampleLevel = std::min(level, 6);
-    if (total > 64U * 1024U * 1024U) {
+    if (total > 64ULL * 1024U * 1024U) {
         sampleLevel = std::min(sampleLevel, 4);
-    } else if (total > 16U * 1024U * 1024U) {
+    } else if (total > 16ULL * 1024U * 1024U) {
         sampleLevel = std::min(sampleLevel, 5);
     }
     std::vector<size_t> sizes(CANDIDATES.size(),
@@ -1449,6 +1571,8 @@ select_filter(const Image& image,
                              previous, image.rowBytes, bpp);
             }
             sizes[candidateIndex] = compressed_size(filtered, sampleLevel);
+        } catch (const std::bad_alloc&) {
+            throw;
         } catch (...) {
             // A failed candidate is simply not considered.
         }
@@ -1461,18 +1585,32 @@ select_filter(const Image& image,
             evaluate(i);
         }
     } else {
+        std::atomic<bool> failed{ false };
+        std::mutex errorMutex;
+        std::exception_ptr workerError;
         std::vector<std::thread> pool;
         pool.reserve(workers);
+        auto run = [&](size_t start) {
+            try {
+                for (size_t candidate = start;
+                     candidate < CANDIDATES.size() && !failed.load();
+                     candidate += workers) {
+                    evaluate(candidate);
+                }
+            } catch (...) {
+                std::lock_guard<std::mutex> lock(errorMutex);
+                if (!workerError) {
+                    workerError = std::current_exception();
+                }
+                failed.store(true);
+            }
+        };
         try {
             for (size_t i = 0; i < workers; ++i) {
-                pool.emplace_back([&, i]() {
-                    for (size_t candidate = i; candidate < CANDIDATES.size();
-                         candidate += workers) {
-                        evaluate(candidate);
-                    }
-                });
+                pool.emplace_back(run, i);
             }
         } catch (...) {
+            failed.store(true);
             for (std::thread& thread : pool) {
                 if (thread.joinable()) {
                     thread.join();
@@ -1481,7 +1619,12 @@ select_filter(const Image& image,
             throw;
         }
         for (std::thread& thread : pool) {
-            thread.join();
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+        if (workerError) {
+            std::rethrow_exception(workerError);
         }
     }
 
@@ -1882,7 +2025,11 @@ reduce_to_palette_impl(Image& image)
     postPlte.reserve(image.before.size());
     for (Chunk& chunk : image.before) {
         if (std::memcmp(chunk.type.data(), "PLTE", 4) == 0
-            || std::memcmp(chunk.type.data(), "tRNS", 4) == 0) {
+            || std::memcmp(chunk.type.data(), "tRNS", 4) == 0
+            || std::memcmp(chunk.type.data(), "bKGD", 4) == 0
+            || std::memcmp(chunk.type.data(), "hIST", 4) == 0) {
+            // Palette conversion replaces PLTE/tRNS; bKGD and hIST would
+            // otherwise still describe the original truecolor image.
             continue;
         }
         if (std::memcmp(chunk.type.data(), "sBIT", 4) == 0) {
@@ -1921,6 +2068,13 @@ reduce_to_palette_impl(Image& image)
         before.push_back(std::move(chunk));
     }
     image.before = std::move(before);
+    image.after.erase(
+        std::remove_if(image.after.begin(), image.after.end(),
+                       [](const Chunk& chunk) {
+                           return std::memcmp(chunk.type.data(), "bKGD", 4) == 0
+                               || std::memcmp(chunk.type.data(), "hIST", 4) == 0;
+                       }),
+        image.after.end());
     return true;
 }
 
@@ -1980,23 +2134,24 @@ build_fdat(RawCompressor& compressor,
 void
 write_fdat(FILE* out, const std::vector<uint8_t>& stream, uint32_t& sequence)
 {
-    std::vector<uint8_t> payload;
     size_t offset = 0;
     do {
         const size_t count = std::min(MAX_FDAT_CHUNK,
                                       stream.size() - offset);
-        payload.resize(4 + count);
-        store_be32(payload.data(), sequence++);
-        std::memcpy(payload.data() + 4, stream.data() + offset, count);
-        write_chunk(out, "fdAT", payload);
+        uint8_t sequenceBytes[4];
+        store_be32(sequenceBytes, sequence++);
+        const uint8_t* slice = count != 0 ? stream.data() + offset : nullptr;
+        write_chunk_parts(out, "fdAT",
+                          { { sequenceBytes, sizeof(sequenceBytes) },
+                            { slice, count } });
         offset += count;
     } while (offset < stream.size());
 }
 
-std::vector<uint8_t>
+std::array<uint8_t, 26>
 build_fctl(const AnimationFrame& frame, uint32_t sequence)
 {
-    std::vector<uint8_t> data(26);
+    std::array<uint8_t, 26> data{};
     uint8_t* p = data.data();
     store_be32(p, sequence);
     store_be32(p + 4, frame.width);
@@ -2199,8 +2354,8 @@ select_interlaced_modes_raster(const uint8_t* raw,
         FILTER_NONE, FILTER_SUB, FILTER_UP, FILTER_AVERAGE, FILTER_PAETH,
         FILTER_MIN_SUM
     };
-    constexpr size_t SAMPLE_MAX = 256U * 1024U;
-    constexpr size_t SAMPLE_MIN = 64U * 1024U;
+    constexpr size_t SAMPLE_MAX = 256ULL * 1024U;
+    constexpr size_t SAMPLE_MIN = 64ULL * 1024U;
 
     size_t total = 0;
     for (const PassLayout& pass : passes) {
@@ -2211,9 +2366,9 @@ select_interlaced_modes_raster(const uint8_t* raw,
     }
 
     int sampleLevel = std::min(level, 6);
-    if (total > 64U * 1024U * 1024U) {
+    if (total > 64ULL * 1024U * 1024U) {
         sampleLevel = std::min(sampleLevel, 4);
-    } else if (total > 16U * 1024U * 1024U) {
+    } else if (total > 16ULL * 1024U * 1024U) {
         sampleLevel = std::min(sampleLevel, 5);
     }
 
@@ -2309,6 +2464,8 @@ select_interlaced_modes_raster(const uint8_t* raw,
                     bestSize = size;
                     best = candidate;
                 }
+            } catch (const std::bad_alloc&) {
+                throw;
             } catch (...) {
                 // A failed candidate is simply not considered.
             }
@@ -2327,6 +2484,8 @@ select_interlaced_modes_raster(const uint8_t* raw,
         size_t mixedSize = std::numeric_limits<size_t>::max();
         try {
             mixedSize = compressed_size(mixedSample, sampleLevel);
+        } catch (const std::bad_alloc&) {
+            throw;
         } catch (...) {
             mixedSize = std::numeric_limits<size_t>::max();
         }
@@ -2341,6 +2500,8 @@ select_interlaced_modes_raster(const uint8_t* raw,
                     globalSize = size;
                     globalBest = candidate;
                 }
+            } catch (const std::bad_alloc&) {
+                throw;
             } catch (...) {
                 // A failed candidate is simply not considered.
             }
@@ -2380,6 +2541,13 @@ struct FilterPlan
     uint8_t* bigramsOut{ nullptr };
     uint8_t* bigentOut{ nullptr };
     uint8_t* conditionalOut{ nullptr };
+
+    bool empty() const
+    {
+        return chosen == nullptr && counterpart == nullptr
+            && bigramsOut == nullptr && bigentOut == nullptr
+            && conditionalOut == nullptr;
+    }
 };
 
 void
@@ -2390,13 +2558,17 @@ filter_group(const Image& image,
              FilterScratch* reusable,
              const FilterPlan& plan)
 {
+    if (filterMode == FILTER_BRUTE && !plan.empty()) {
+        throw std::runtime_error(
+            "brute filter cannot participate in shared row decisions");
+    }
     filtered.resize(group.filteredSize);
     const size_t bpp = bytes_per_pixel(image);
     const size_t stride = image.rowBytes + 1;
     if (filterMode == FILTER_BRUTE) {
         // Reusing several full rows as compression context is not worthwhile
         // for extremely wide images and would need a large scratch buffer.
-        if (stride <= 16U * 1024U * 1024U) {
+        if (stride <= 16ULL * 1024U * 1024U) {
             filter_group_brute(image, group, filtered);
             return;
         }
@@ -2511,8 +2683,8 @@ compress_group(const Image& image,
 
 // Stream compressed row groups to `emit` in order.  Worker threads and their
 // per-worker zlib/scratch state are created once for the whole image instead of
-// once per batch; a two-buffer handoff keeps at most two batches of compressed
-// data alive while the writer drains them.
+// once per batch.  A single wave buffer is reused; the main thread emits each
+// wave before the workers start the next one.
 template <typename Emit>
 void
 compress_groups(const Image& image,
@@ -2561,9 +2733,7 @@ compress_groups(const Image& image,
         return;
     }
 
-    std::array<std::vector<CompressedGroup>, 2> buffers;
-    buffers[0].resize(batchSize);
-    buffers[1].resize(batchSize);
+    std::vector<CompressedGroup> buffer(batchSize);
 
     std::atomic<bool> failed{ false };
     std::mutex errorMutex;
@@ -2602,7 +2772,6 @@ compress_groups(const Image& image,
             if (usable && !failed.load()) {
                 const size_t begin = wave * batchSize;
                 const size_t count = std::min(batchSize, totalGroups - begin);
-                std::vector<CompressedGroup>& buffer = buffers[wave % 2];
                 for (size_t i = index; i < count && !failed.load();
                      i += workers) {
                     try {
@@ -2631,11 +2800,7 @@ compress_groups(const Image& image,
 
     std::vector<std::thread> pool;
     pool.reserve(workers);
-    try {
-        for (size_t i = 0; i < workers; ++i) {
-            pool.emplace_back(worker, i);
-        }
-    } catch (...) {
+    auto shutdown_and_join = [&]() {
         {
             std::lock_guard<std::mutex> lock(syncMutex);
             stop = true;
@@ -2646,43 +2811,44 @@ compress_groups(const Image& image,
                 thread.join();
             }
         }
+    };
+    try {
+        for (size_t i = 0; i < workers; ++i) {
+            pool.emplace_back(worker, i);
+        }
+    } catch (...) {
+        shutdown_and_join();
         throw;
     }
 
-    for (size_t wave = 0; wave < waveCount; ++wave) {
-        const size_t begin = wave * batchSize;
-        const size_t count = std::min(batchSize, totalGroups - begin);
-        {
-            std::lock_guard<std::mutex> lock(syncMutex);
-            generation = wave + 1;
-            completed = 0;
+    try {
+        for (size_t wave = 0; wave < waveCount; ++wave) {
+            const size_t begin = wave * batchSize;
+            const size_t count = std::min(batchSize, totalGroups - begin);
+            {
+                std::lock_guard<std::mutex> lock(syncMutex);
+                generation = wave + 1;
+                completed = 0;
+            }
+            syncCondition.notify_all();
+            {
+                std::unique_lock<std::mutex> lock(syncMutex);
+                syncCondition.wait(lock, [&]() {
+                    return stop || completed == workers;
+                });
+            }
+            if (failed.load()) {
+                break;
+            }
+            for (size_t i = 0; i < count; ++i) {
+                emit(begin + i, buffer[i]);
+            }
         }
-        syncCondition.notify_all();
-        {
-            std::unique_lock<std::mutex> lock(syncMutex);
-            syncCondition.wait(lock, [&]() {
-                return stop || completed == workers;
-            });
-        }
-        if (failed.load()) {
-            break;
-        }
-        std::vector<CompressedGroup>& buffer = buffers[wave % 2];
-        for (size_t i = 0; i < count; ++i) {
-            emit(begin + i, buffer[i]);
-        }
+    } catch (...) {
+        shutdown_and_join();
+        throw;
     }
-
-    {
-        std::lock_guard<std::mutex> lock(syncMutex);
-        stop = true;
-    }
-    syncCondition.notify_all();
-    for (std::thread& thread : pool) {
-        if (thread.joinable()) {
-            thread.join();
-        }
-    }
+    shutdown_and_join();
     if (error) {
         std::rethrow_exception(error);
     }
@@ -2791,9 +2957,9 @@ create_temp_file(const fs::path& path, fs::path& tempPath)
                             + "." + std::to_string(counter));
         int descriptor;
 #ifdef _WIN32
-        descriptor = _open(tempPath.string().c_str(),
-                           _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY,
-                           _S_IREAD | _S_IWRITE);
+        descriptor = _wopen(tempPath.wstring().c_str(),
+                            _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY,
+                            _S_IREAD | _S_IWRITE);
 #else
         descriptor = ::open(tempPath.string().c_str(),
                             O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
@@ -2934,7 +3100,6 @@ encode_candidate(const fs::path& path,
     FILE* out = create_temp_file(path, temp);
 
     EncodeStats stats;
-    stats.inputBytes = image.raw.size();
     stats.chunks = interlaced ? 1 : totalGroups;
     try {
         write_all(out, PNG_SIGNATURE.data(), PNG_SIGNATURE.size());
@@ -2950,20 +3115,20 @@ encode_candidate(const fs::path& path,
             store_be32(actl.data() + 4, image.animationPlays);
             write_chunk(out, "acTL", actl);
             if (!image.frames.empty() && image.frames.front().defaultImage) {
-                const std::vector<uint8_t> fctl =
+                const std::array<uint8_t, 26> fctl =
                     build_fctl(image.frames.front(), sequence++);
-                write_chunk(out, "fcTL", fctl);
+                write_chunk(out, "fcTL", fctl.data(), fctl.size());
             }
         }
 
         const uint8_t header = zlib_header(level);
+        const uint8_t zlibHeader[2] = { 0x78, header };
         uLong adler = static_cast<uLong>(adler32_bytes(0, nullptr, 0));
         uint64_t idatOffset = 0;
         uint64_t totalUncompressed = 0;
         std::vector<PibpEntry> pibp;
         pibp.reserve(totalGroups);
 
-        std::vector<uint8_t> payload;
         auto emit = [&](size_t index, const CompressedGroup& result) {
             adler = adler32_combine(adler, static_cast<uLong>(result.adler),
                                     static_cast<z_off_t>(result.uncompressedSize));
@@ -2973,28 +3138,31 @@ encode_candidate(const fs::path& path,
                     > std::numeric_limits<uint32_t>::max()) {
                 throw std::runtime_error("PNG row group is too large");
             }
-            payload.clear();
-            payload.reserve(result.data.size() + 6);
-            if (index == 0) {
-                payload.push_back(0x78);
-                payload.push_back(header);
-            }
-            payload.insert(payload.end(), result.data.begin(), result.data.end());
-            if (index + 1 == totalGroups) {
-                uint8_t trailer[4];
+            const bool first = index == 0;
+            const bool last = index + 1 == totalGroups;
+            const uint8_t* headerData = first ? zlibHeader : nullptr;
+            const size_t headerSize = first ? sizeof(zlibHeader) : 0U;
+            uint8_t trailer[4] = { 0, 0, 0, 0 };
+            if (last) {
                 store_be32(trailer, static_cast<uint32_t>(adler));
-                payload.insert(payload.end(), trailer, trailer + 4);
             }
+            const size_t trailerSize = last ? sizeof(trailer) : 0U;
+            const size_t payloadSize =
+                headerSize + result.data.size() + trailerSize;
             if (idatOffset > MAX_COMPRESSED_BYTES
-                || payload.size() > MAX_COMPRESSED_BYTES - idatOffset) {
+                || payloadSize > MAX_COMPRESSED_BYTES - idatOffset) {
                 throw std::runtime_error("compressed PNG data is too large");
             }
-            const uint64_t deflateOffset = idatOffset + (index == 0 ? 2U : 0U);
+            const uint64_t deflateOffset = idatOffset + (first ? 2U : 0U);
             pibp.push_back(PibpEntry{ deflateOffset,
                                       static_cast<uint32_t>(result.data.size()),
                                       static_cast<uint32_t>(result.uncompressedSize) });
-            write_chunk(out, "IDAT", payload);
-            idatOffset += payload.size();
+            write_chunk_parts(out, "IDAT", {
+                { headerData, headerSize },
+                { result.data.data(), result.data.size() },
+                { trailer, trailerSize },
+            });
+            idatOffset += payloadSize;
         };
 
         if (interlaced) {
@@ -3031,7 +3199,6 @@ encode_candidate(const fs::path& path,
             FilterScratch scratch;
             scratch.prepare(image.rowBytes + 1);
             uint32_t singleAdler = adler32_bytes(0, nullptr, 0);
-            uint64_t interlacedBytes = 0;
             try {
                 for (size_t passIndex = 0; passIndex < passes.size();
                      ++passIndex) {
@@ -3046,7 +3213,6 @@ encode_candidate(const fs::path& path,
                     singleAdler = adler32_bytes(
                         singleAdler, passFiltered.data(),
                         passFiltered.size());
-                    interlacedBytes += passFiltered.size();
                     --active;
                     compress_stream(
                         zs, passFiltered.data(), passFiltered.size(),
@@ -3058,20 +3224,18 @@ encode_candidate(const fs::path& path,
             }
             deflateEnd(&zs);
             compressed.resize(used);
-            std::vector<uint8_t> payload;
-            payload.reserve(compressed.size() + 6);
-            payload.push_back(0x78);
-            payload.push_back(header);
-            payload.insert(payload.end(), compressed.begin(), compressed.end());
             uint8_t trailer[4];
             store_be32(trailer, singleAdler);
-            payload.insert(payload.end(), trailer, trailer + 4);
-            if (payload.size() > MAX_COMPRESSED_BYTES) {
+            const size_t payloadSize =
+                sizeof(zlibHeader) + compressed.size() + sizeof(trailer);
+            if (payloadSize > MAX_COMPRESSED_BYTES) {
                 throw std::runtime_error("compressed PNG data is too large");
             }
-            write_chunk(out, "IDAT", payload);
-            idatOffset = payload.size();
-            totalUncompressed = interlacedBytes;
+            write_chunk_parts(out, "IDAT", {
+                { zlibHeader, sizeof(zlibHeader) },
+                { compressed.data(), compressed.size() },
+                { trailer, sizeof(trailer) },
+            });
         } else if (totalGroups == 1) {
             // Small images and --cutoff images skip the thread pool.  The
             // whole filtered raster is available, so use the complete-stream
@@ -3096,21 +3260,18 @@ encode_candidate(const fs::path& path,
         // Keep non-APNG trailing ancillary data in place.  Frames are written
         // before them so fcTL/fdAT stay grouped directly after IDAT.
         if (image.animated) {
-            // Reuse one compressor and filter scratch across every frame
-            // instead of reallocating their tables per frame.  Every fdAT
-            // frame is a complete zlib stream, so this path can use the
-            // whole-buffer compressor.
-            FilterScratch frameScratch;
-            RawCompressor frameCompressor(level);
-            uint64_t fdatBytes = 0;
-            for (const AnimationFrame& frame : image.frames) {
-                if (frame.defaultImage) {
-                    continue;
+            std::vector<size_t> frameIndices;
+            frameIndices.reserve(image.frames.size());
+            for (size_t i = 0; i < image.frames.size(); ++i) {
+                if (!image.frames[i].defaultImage) {
+                    frameIndices.push_back(i);
                 }
-                const std::vector<uint8_t> fctl =
-                    build_fctl(frame, sequence++);
-                write_chunk(out, "fcTL", fctl);
-                std::vector<uint8_t> filtered;
+            }
+            auto build_frame_data = [&](const AnimationFrame& frame,
+                                        FilterScratch& scratch,
+                                        RawCompressor& compressor,
+                                        std::vector<uint8_t>& filtered,
+                                        std::vector<uint8_t>& fdat) {
                 if (interlaced) {
                     const size_t frameBytes = frame_row_bytes(image, frame);
                     std::array<int, 7> modes{};
@@ -3127,20 +3288,213 @@ encode_candidate(const fs::path& path,
                         frameBytes, image.bitDepth, image.channels, modes,
                         filtered);
                 } else {
-                    filter_frame(image, frame, filterMode, frameScratch,
-                                 filtered);
+                    filter_frame(image, frame, filterMode, scratch, filtered);
                 }
-                std::vector<uint8_t> fdat;
-                build_fdat(frameCompressor, filtered, level, fdat);
-                if (fdat.size() > MAX_COMPRESSED_BYTES
-                    || fdatBytes > MAX_APNG_COMPRESSED_BYTES
-                    || fdat.size()
-                        > MAX_APNG_COMPRESSED_BYTES - fdatBytes) {
-                    throw std::runtime_error(
-                        "compressed APNG frame data is too large");
+                build_fdat(compressor, filtered, level, fdat);
+            };
+
+            const size_t frameCount = frameIndices.size();
+            size_t workers = 1;
+            if (frameCount > 1 && poolThreads > 1) {
+                uint64_t maxFrameBytes = 0;
+                for (size_t index : frameIndices) {
+                    const AnimationFrame& frame = image.frames[index];
+                    const uint64_t bytes = static_cast<uint64_t>(
+                        frame_row_bytes(image, frame)) * frame.height;
+                    maxFrameBytes = std::max(maxFrameBytes, bytes);
                 }
-                fdatBytes += fdat.size();
-                write_fdat(out, fdat, sequence);
+                constexpr size_t MAX_FRAME_ENCODE_WORK_BYTES =
+                    256ULL * 1024U * 1024U;
+                size_t memoryWorkers = 1;
+                if (maxFrameBytes != 0) {
+                    memoryWorkers = static_cast<size_t>(std::max<uint64_t>(
+                        1, MAX_FRAME_ENCODE_WORK_BYTES / maxFrameBytes));
+                }
+                workers = std::min<size_t>(
+                    frameCount, std::min(poolThreads, memoryWorkers));
+            }
+
+            if (workers <= 1) {
+                FilterScratch frameScratch;
+                RawCompressor frameCompressor(level);
+                std::vector<uint8_t> frameFiltered;
+                std::vector<uint8_t> encoded;
+                uint64_t fdatBytes = 0;
+                for (size_t index : frameIndices) {
+                    const AnimationFrame& frame = image.frames[index];
+                    build_frame_data(frame, frameScratch, frameCompressor,
+                                     frameFiltered, encoded);
+                    const uint64_t encodedSize = encoded.size();
+                    if (encodedSize > MAX_COMPRESSED_BYTES
+                        || fdatBytes > MAX_APNG_COMPRESSED_BYTES
+                        || encodedSize
+                            > MAX_APNG_COMPRESSED_BYTES - fdatBytes) {
+                        throw std::runtime_error(
+                            "compressed APNG frame data is too large");
+                    }
+                    fdatBytes += encodedSize;
+                    const std::array<uint8_t, 26> fctl =
+                        build_fctl(frame, sequence++);
+                    write_chunk(out, "fcTL", fctl.data(), fctl.size());
+                    write_fdat(out, encoded, sequence);
+                }
+            } else {
+                struct FrameResult
+                {
+                    bool ready{ false };
+                    std::vector<uint8_t> data;
+                };
+                std::vector<FrameResult> results(frameCount);
+                std::mutex frameMutex;
+                std::condition_variable workCondition;
+                std::condition_variable resultCondition;
+                size_t nextFrame = 0;
+                size_t consumed = 0;
+                const size_t maxAhead = workers;
+                bool stopFrames = false;
+                bool frameFailed = false;
+                std::exception_ptr frameError;
+                uint64_t totalFdatBytes = 0;
+                std::vector<std::vector<uint8_t>> freeBuffers;
+                freeBuffers.reserve(workers);
+
+                auto worker = [&]() {
+                    try {
+                        FilterScratch scratch;
+                        RawCompressor compressor(level);
+                        std::vector<uint8_t> filtered;
+                        for (;;) {
+                            size_t pos = 0;
+                            std::vector<uint8_t> encoded;
+                            {
+                                std::unique_lock<std::mutex> lock(frameMutex);
+                                workCondition.wait(lock, [&]() {
+                                    return stopFrames || frameFailed
+                                        || (nextFrame < frameCount
+                                            && nextFrame
+                                                < consumed + maxAhead);
+                                });
+                                if (stopFrames || frameFailed
+                                    || nextFrame >= frameCount) {
+                                    break;
+                                }
+                                pos = nextFrame++;
+                                if (!freeBuffers.empty()) {
+                                    encoded = std::move(freeBuffers.back());
+                                    freeBuffers.pop_back();
+                                }
+                            }
+                            try {
+                                const AnimationFrame& frame =
+                                    image.frames[frameIndices[pos]];
+                                build_frame_data(frame, scratch, compressor,
+                                                 filtered, encoded);
+                                const uint64_t encodedSize = encoded.size();
+                                {
+                                    std::lock_guard<std::mutex> lock(
+                                        frameMutex);
+                                    if (frameFailed) {
+                                        break;
+                                    }
+                                    if (encodedSize > MAX_COMPRESSED_BYTES
+                                        || totalFdatBytes
+                                            > MAX_APNG_COMPRESSED_BYTES
+                                        || encodedSize
+                                            > MAX_APNG_COMPRESSED_BYTES
+                                                - totalFdatBytes) {
+                                        throw std::runtime_error(
+                                            "compressed APNG frame data "
+                                            "is too large");
+                                    }
+                                    totalFdatBytes += encodedSize;
+                                    results[pos].data = std::move(encoded);
+                                    results[pos].ready = true;
+                                }
+                                resultCondition.notify_all();
+                            } catch (...) {
+                                std::lock_guard<std::mutex> lock(frameMutex);
+                                if (!frameError) {
+                                    frameError = std::current_exception();
+                                }
+                                frameFailed = true;
+                                resultCondition.notify_all();
+                                workCondition.notify_all();
+                                break;
+                            }
+                        }
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lock(frameMutex);
+                        if (!frameError) {
+                            frameError = std::current_exception();
+                        }
+                        frameFailed = true;
+                        resultCondition.notify_all();
+                        workCondition.notify_all();
+                    }
+                };
+
+                std::vector<std::thread> workerPool;
+                workerPool.reserve(workers);
+                auto stop_and_join = [&]() {
+                    {
+                        std::lock_guard<std::mutex> lock(frameMutex);
+                        stopFrames = true;
+                    }
+                    workCondition.notify_all();
+                    for (std::thread& thread : workerPool) {
+                        if (thread.joinable()) {
+                            thread.join();
+                        }
+                    }
+                    workerPool.clear();
+                };
+                try {
+                    for (size_t i = 0; i < workers; ++i) {
+                        workerPool.emplace_back(worker);
+                    }
+                } catch (...) {
+                    stop_and_join();
+                    throw;
+                }
+                try {
+                    for (size_t pos = 0; pos < frameCount; ++pos) {
+                        std::vector<uint8_t> encoded;
+                        bool failed = false;
+                        {
+                            std::unique_lock<std::mutex> lock(frameMutex);
+                            resultCondition.wait(lock, [&]() {
+                                return frameFailed || results[pos].ready;
+                            });
+                            if (frameFailed) {
+                                failed = true;
+                            } else {
+                                encoded = std::move(results[pos].data);
+                                consumed = pos + 1;
+                            }
+                        }
+                        workCondition.notify_all();
+                        if (failed) {
+                            break;
+                        }
+                        const AnimationFrame& frame =
+                            image.frames[frameIndices[pos]];
+                        const std::array<uint8_t, 26> fctl =
+                            build_fctl(frame, sequence++);
+                        write_chunk(out, "fcTL", fctl.data(), fctl.size());
+                        write_fdat(out, encoded, sequence);
+                        {
+                            std::lock_guard<std::mutex> lock(frameMutex);
+                            freeBuffers.push_back(std::move(encoded));
+                        }
+                    }
+                } catch (...) {
+                    stop_and_join();
+                    throw;
+                }
+                stop_and_join();
+                if (frameError) {
+                    std::rethrow_exception(frameError);
+                }
             }
         }
         for (const Chunk& chunk : image.after) {
@@ -3162,11 +3516,12 @@ encode_candidate(const fs::path& path,
         out = nullptr;
 
         std::error_code sizeError;
-        stats.outputBytes = static_cast<size_t>(fs::file_size(temp, sizeError));
+        const uintmax_t outputBytes = fs::file_size(temp, sizeError);
         if (sizeError) {
-            stats.outputBytes = 0;
+            throw std::runtime_error("cannot inspect output size: "
+                                     + sizeError.message());
         }
-        stats.compressedBytes = static_cast<size_t>(idatOffset);
+        stats.outputBytes = static_cast<size_t>(outputBytes);
     } catch (...) {
         if (out != nullptr) {
             std::fclose(out);
@@ -3207,9 +3562,13 @@ write_png(const fs::path& path, const Image& image, const EncodeOptions& options
     const size_t cutoff = std::min(MAX_CHUNK, options.cutoff);
     const size_t poolThreads = thread_count(options.threads);
     const int level = std::max(0, std::min(9, options.level));
-    const std::vector<RowGroup> groups = make_groups(image, chunkSize, cutoff);
-    if (groups.size() > MAX_PIBP_ENTRIES && !options.interlace) {
-        throw std::runtime_error("PNG row group count exceeds the piBP limit");
+    std::vector<RowGroup> groups;
+    if (!options.interlace) {
+        groups = make_groups(image, chunkSize, cutoff);
+        if (groups.size() > MAX_PIBP_ENTRIES) {
+            throw std::runtime_error(
+                "PNG row group count exceeds the piBP limit");
+        }
     }
     const bool wantsAuto =
         std::find(requested.begin(), requested.end(), FILTER_AUTO)
@@ -3326,10 +3685,17 @@ write_png(const fs::path& path, const Image& image, const EncodeOptions& options
                     plan.chosen = conditionalDecisions.data();
                 }
             }
-            results.push_back(encode_candidate(path, image, modes[i], plan,
-                                               groups, chunkSize, poolThreads,
-                                               level, options.interlace, temp));
-            temps.push_back(std::move(temp));
+            const EncodeStats stats = encode_candidate(
+                path, image, modes[i], plan, groups, chunkSize,
+                poolThreads, level, options.interlace, temp);
+            try {
+                temps.push_back(std::move(temp));
+            } catch (...) {
+                std::error_code ignored;
+                fs::remove(temp, ignored);
+                throw;
+            }
+            results.push_back(stats);
             if (results[i].outputBytes < results[best].outputBytes) {
                 best = i;
             }

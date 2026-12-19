@@ -23,9 +23,16 @@ CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
 
 
 def raw_size(path):
-    data = pathlib.Path(path).read_bytes()[:26]
+    with open(path, "rb") as handle:
+        data = handle.read(26)
+    if len(data) < 26 or data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError(f"not a PNG: {path}")
     width, height, depth, color = struct.unpack(">IIBB", data[16:26])
-    return width * height * CHANNELS[color] * depth // 8
+    channels = CHANNELS.get(color)
+    if channels is None:
+        raise ValueError(f"unsupported PNG color type {color}: {path}")
+    row_bytes = (width * channels * depth + 7) // 8
+    return row_bytes * height
 
 STANDARD = ["none", "sub", "up", "average", "paeth"]
 EXISTING = STANDARD + ["minsum", "entropy", "bigrams", "bigent", "brute"]

@@ -16,10 +16,14 @@
 # environment.  CMake re-includes this file in try_compile projects, where the
 # cache variable is not propagated, hence the environment fallback.
 
-set(MUSL_TRIPLE "x86_64-linux-musl" CACHE STRING "musl target triple")
+set(MUSL_TRIPLE "" CACHE STRING "musl target triple")
 set(MUSL_CROSS "" CACHE PATH "musl C++ cross toolchain root")
 if(NOT MUSL_TRIPLE)
-  set(MUSL_TRIPLE "$ENV{MUSL_TRIPLE}")
+  if(DEFINED ENV{MUSL_TRIPLE} AND NOT "$ENV{MUSL_TRIPLE}" STREQUAL "")
+    set(MUSL_TRIPLE "$ENV{MUSL_TRIPLE}")
+  else()
+    set(MUSL_TRIPLE "x86_64-linux-musl")
+  endif()
 endif()
 if(NOT MUSL_CROSS)
   set(MUSL_CROSS "$ENV{MUSL_CROSS}")

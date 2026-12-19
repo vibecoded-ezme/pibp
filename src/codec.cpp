@@ -72,6 +72,31 @@ RawDecompressor::decompress(const uint8_t* input,
         && actualOut == outputSize;
 }
 
+RawDecompressor::ZlibStatus
+RawDecompressor::decompress_zlib(const uint8_t* input,
+                                 size_t inputSize,
+                                 uint8_t* output,
+                                 size_t outputSize,
+                                 size_t& actualInput,
+                                 size_t& actualOutput)
+{
+    auto* decompressor = static_cast<libdeflate_decompressor*>(handle_);
+    size_t actualIn = 0;
+    size_t actualOut = 0;
+    const libdeflate_result result = libdeflate_zlib_decompress_ex(
+        decompressor, input, inputSize, output, outputSize, &actualIn,
+        &actualOut);
+    actualInput = actualIn;
+    actualOutput = actualOut;
+    if (result == LIBDEFLATE_SUCCESS) {
+        return ZlibStatus::Ok;
+    }
+    if (result == LIBDEFLATE_INSUFFICIENT_SPACE) {
+        return ZlibStatus::InsufficientSpace;
+    }
+    return ZlibStatus::BadData;
+}
+
 uint32_t
 adler32_bytes(uint32_t adler, const void* data, size_t size)
 {

@@ -7,8 +7,8 @@ files also carry a private `piBP` chunk so a later run can decode those chunks
 in parallel.
 
 - Parallel encoding with independent IDAT chunks.
-- libdeflate for single-chunk encoding, APNG frames, `piBP` block decoding,
-  and checksums.
+- libdeflate for non-interlaced single-chunk encoding, APNG frames, small
+  buffered PNG decode, `piBP` block decoding, and checksums.
 - Standard zlib stream; any PNG decoder can read the output.
 - Parallel `piBP` decoding for files produced by `pibp`, using the bundled
   single-header `pidb.h` engine (`include/pidb.h`, `src/pidb_impl.cpp`).
@@ -61,25 +61,27 @@ pibp --filter good input.png output.png
 Options:
 
 ```text
--b N           Target uncompressed chunk size in KiB (default 128)
+-b N           Target uncompressed chunk size in KiB (default 128,
+               4..131072; alias --block-size)
 -p N           Worker threads for encoding and decoding
-               (0 = all logical CPUs, default)
--l N           Compression level 0..9 (default 6)
-    --cutoff N Single-shot threshold in KiB (default: same as -b;
+               (0 = all logical CPUs, max 64, default; alias --threads)
+-l N           Compression level 0..9 (default 6; alias --level)
+-0..-9         Shorthand for -l 0..9
+-o FILE        Output path (alternative to positional OUTPUT)
+-f, --force    Overwrite an existing output file
+-v, --verbose  Print chunk, decode, and size information
+    --cutoff N Single-shot threshold in KiB (0..131072; default: same as -b;
                0 always uses the independent-chunk path)
     --filter L Row filters in oxipng order, comma-separated:
-               0 none, 1 sub, 2 up, 3 average, 4 paeth, 5 minsum,
-               6 entropy, 7 bigrams, 8 bigent, 9 brute
-                Names and ranges such as 0-13 are accepted.
-                all = 0-13; fast = 0,13; good = 0,8,9,13.
-                auto is a pibp-only keyword; with --interlace it
-                selects a strategy per Adam7 pass.
-                pibp extras: 10 runlength, 11 conditionalentropy,
-                12 lz77, 13 lz77entropy
+               0 none, 1 sub, 2 up, 3 average, 4 paeth, 5 minsum
+               (alias adaptive), 6 entropy, 7 bigrams, 8 bigent, 9 brute
+               Names and ranges such as 0-13 are accepted.
+               all = 0-13; fast = 0,13; good = 0,8,9,13.
+               auto is a pibp-only keyword; with --interlace it
+               selects a strategy per Adam7 pass.
+               pibp extras: 10 runlength, 11 conditionalentropy,
+               12 lz77, 13 lz77entropy
                Default: auto
--o FILE        Output path (alternative to positional OUTPUT)
--f             Overwrite an existing output file
--v             Print chunk, decode, and size information
     --interlace Write an Adam7-interlaced PNG (testing aid; one stream,
                no piBP)
     --strip-safe Strip all unneeded chunks except the standard color
@@ -92,7 +94,7 @@ Options:
                indexed palette
     --print-diff Print signed output size change from input,
                  e.g. -0.1%, +5.0%
--h, --help     Show this help
+-h, --help     Show this help; --verbose expands the option list
 -V, --version  Show the version
 ```
 

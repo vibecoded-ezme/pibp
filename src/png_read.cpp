@@ -1,30 +1,22 @@
 #include "png.hpp"
 #include "codec.hpp"
 #include "pidb.h"
+#include "unfilter.hpp"
 
 #include <algorithm>
 #include <cerrno>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
+#include <exception>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 #include <zlib.h>
-
-#if defined(__x86_64__) && !defined(PIBP_FORCE_SCALAR) \
-    && (defined(__GNUC__) || defined(__clang__))
-#define PIBP_X86_SIMD 1
-#include <cpuid.h>
-#include <immintrin.h>
-#endif
-
-#if defined(__aarch64__) && !defined(__AARCH64EB__) \
-    && !defined(PIBP_FORCE_SCALAR) \
-    && (defined(__GNUC__) || defined(__clang__))
-#define PIBP_NEON 1
-#include <arm_neon.h>
-#endif
 
 #ifndef _WIN32
 #include <fcntl.h>
@@ -41,9 +33,13 @@ constexpr std::array<uint8_t, 8> PNG_SIGNATURE{
 };
 
 // Parallel decoding only pays for itself once each worker has enough data.
-constexpr size_t MIN_PARALLEL_DECODE = 256U * 1024U;
+constexpr size_t MIN_PARALLEL_DECODE = 256ULL * 1024U;
 // Total filtered buffers held by the parallel piBP decoder.
-constexpr size_t MAX_PARALLEL_DECODE_BYTES = 128U * 1024U * 1024U;
+constexpr size_t MAX_PARALLEL_DECODE_BYTES = 128ULL * 1024U * 1024U;
+// Bound compressed APNG frame data held while parallel stream decoding.
+constexpr size_t MAX_APNG_FRAME_DECODE_BYTES = 512ULL * 1024U * 1024U;
+// Bound compressed input plus concurrently allocated raw frame buffers.
+constexpr size_t MAX_APNG_FRAME_DECODE_WORK_BYTES = 768ULL * 1024U * 1024U;
 
 uint8_t
 channels_for(uint8_t colorType)
@@ -127,8 +123,9 @@ should_keep_chunk(const ReadOptions& options,
             return (safe || standard) && !chunk_in_list(options.chunkList, type);
         case ChunkMode::Keep:
             return chunk_in_list(options.chunkList, type);
+        default:
+            return false;
     }
-    return false;
 }
 
 bool
@@ -155,791 +152,14 @@ type_string(const std::array<char, 4>& type)
     return std::string(type.data(), sizeof(type));
 }
 
-uint8_t
-paeth(uint8_t a, uint8_t b, uint8_t c)
-{
-    const int p = static_cast<int>(a) + static_cast<int>(b) - static_cast<int>(c);
-    const int pa = p >= static_cast<int>(a) ? p - static_cast<int>(a) : static_cast<int>(a) - p;
-    const int pb = p >= static_cast<int>(b) ? p - static_cast<int>(b) : static_cast<int>(b) - p;
-    const int pc = p >= static_cast<int>(c) ? p - static_cast<int>(c) : static_cast<int>(c) - p;
-    if (pa <= pb && pa <= pc) {
-        return a;
-    }
-    return pb <= pc ? b : c;
-}
-
-#if defined(PIBP_X86_SIMD)
-// One pixel (3 or 4 bytes) at a time.  The left-hand prediction is the
-// previous pixel, so the row stays sequential, but the per-pixel average and
-// Paeth maths vectorise well.
-__m128i
-unfilter_load4(const void* p)
-{
-    int value = 0;
-    std::memcpy(&value, p, sizeof(value));
-    return _mm_cvtsi32_si128(value);
-}
-
-__m128i
-unfilter_load3(const void* p)
-{
-    uint32_t value = 0;
-    std::memcpy(&value, p, 3);
-    return _mm_cvtsi32_si128(static_cast<int>(value));
-}
-
-void
-unfilter_store3(void* p, __m128i value)
-{
-    const int tmp = _mm_cvtsi128_si32(value);
-    std::memcpy(p, &tmp, 3);
-}
-
-void
-unfilter_store4(void* p, __m128i value)
-{
-    const int tmp = _mm_cvtsi128_si32(value);
-    std::memcpy(p, &tmp, 4);
-}
-
-void
-unfilter_sub3(uint8_t* dst, const uint8_t* src, size_t size)
-{
-    __m128i previous = _mm_setzero_si128();
-    while (size >= 4) {
-        previous = _mm_add_epi8(unfilter_load4(src), previous);
-        unfilter_store3(dst, previous);
-        src += 3;
-        dst += 3;
-        size -= 3;
-    }
-    if (size != 0) {
-        previous = _mm_add_epi8(unfilter_load3(src), previous);
-        unfilter_store3(dst, previous);
-    }
-}
-
-void
-unfilter_sub4(uint8_t* dst, const uint8_t* src, size_t size)
-{
-    __m128i previous = _mm_setzero_si128();
-    size += 4;
-    while (size > 4) {
-        previous = _mm_add_epi8(unfilter_load4(src), previous);
-        unfilter_store4(dst, previous);
-        src += 4;
-        dst += 4;
-        size -= 4;
-    }
-}
-
-void
-unfilter_avg3(uint8_t* dst,
-              const uint8_t* src,
-              const uint8_t* prev,
-              size_t size)
-{
-    const __m128i one = _mm_set1_epi8(1);
-    __m128i previous = _mm_setzero_si128();
-    while (size >= 4) {
-        const __m128i up = unfilter_load4(prev);
-        const __m128i left = previous;
-        const __m128i row = unfilter_load4(src);
-        // PNG truncates, but _mm_avg_epu8 rounds up; correct the round-up.
-        __m128i average = _mm_avg_epu8(left, up);
-        average = _mm_sub_epi8(
-            average, _mm_and_si128(_mm_xor_si128(left, up), one));
-        previous = _mm_add_epi8(row, average);
-        unfilter_store3(dst, previous);
-        src += 3;
-        dst += 3;
-        prev += 3;
-        size -= 3;
-    }
-    if (size != 0) {
-        const __m128i up = unfilter_load3(prev);
-        const __m128i left = previous;
-        const __m128i row = unfilter_load3(src);
-        __m128i average = _mm_avg_epu8(left, up);
-        average = _mm_sub_epi8(
-            average, _mm_and_si128(_mm_xor_si128(left, up), one));
-        unfilter_store3(dst, _mm_add_epi8(row, average));
-    }
-}
-
-void
-unfilter_avg4(uint8_t* dst,
-              const uint8_t* src,
-              const uint8_t* prev,
-              size_t size)
-{
-    const __m128i one = _mm_set1_epi8(1);
-    __m128i previous = _mm_setzero_si128();
-    size += 4;
-    while (size > 4) {
-        const __m128i up = unfilter_load4(prev);
-        const __m128i left = previous;
-        const __m128i row = unfilter_load4(src);
-        __m128i average = _mm_avg_epu8(left, up);
-        average = _mm_sub_epi8(
-            average, _mm_and_si128(_mm_xor_si128(left, up), one));
-        previous = _mm_add_epi8(row, average);
-        unfilter_store4(dst, previous);
-        src += 4;
-        dst += 4;
-        prev += 4;
-        size -= 4;
-    }
-}
-
-__m128i
-unfilter_abs16(__m128i value)
-{
-    const __m128i negative = _mm_cmplt_epi16(value, _mm_setzero_si128());
-    value = _mm_xor_si128(value, negative);
-    return _mm_sub_epi16(value, negative);
-}
-
-__m128i
-unfilter_select(__m128i condition, __m128i ifTrue, __m128i ifFalse)
-{
-    return _mm_or_si128(_mm_and_si128(condition, ifTrue),
-                        _mm_andnot_si128(condition, ifFalse));
-}
-
-void
-unfilter_paeth3(uint8_t* dst,
-                const uint8_t* src,
-                const uint8_t* prev,
-                size_t size)
-{
-    const __m128i zero = _mm_setzero_si128();
-    __m128i upLeft = zero;
-    __m128i up = zero;
-    __m128i left = zero;
-    __m128i row = zero;
-    auto step = [&](const __m128i nextUp, const __m128i nextRow) {
-        upLeft = up;
-        up = _mm_unpacklo_epi8(nextUp, zero);
-        left = row;
-        row = _mm_unpacklo_epi8(nextRow, zero);
-        const __m128i pa = _mm_sub_epi16(up, upLeft);
-        const __m128i pb = _mm_sub_epi16(left, upLeft);
-        const __m128i pc = _mm_add_epi16(pa, pb);
-        const __m128i absA = unfilter_abs16(pa);
-        const __m128i absB = unfilter_abs16(pb);
-        const __m128i absC = unfilter_abs16(pc);
-        const __m128i smallest =
-            _mm_min_epi16(absC, _mm_min_epi16(absA, absB));
-        const __m128i nearest = unfilter_select(
-            _mm_cmpeq_epi16(smallest, absA), left,
-            unfilter_select(_mm_cmpeq_epi16(smallest, absB), up, upLeft));
-        row = _mm_add_epi8(row, nearest);
-    };
-    while (size >= 4) {
-        step(unfilter_load4(prev), unfilter_load4(src));
-        unfilter_store3(dst, _mm_packus_epi16(row, row));
-        src += 3;
-        dst += 3;
-        prev += 3;
-        size -= 3;
-    }
-    if (size != 0) {
-        step(unfilter_load3(prev), unfilter_load3(src));
-        unfilter_store3(dst, _mm_packus_epi16(row, row));
-    }
-}
-
-void
-unfilter_paeth4(uint8_t* dst,
-                const uint8_t* src,
-                const uint8_t* prev,
-                size_t size)
-{
-    const __m128i zero = _mm_setzero_si128();
-    __m128i upLeft = zero;
-    __m128i up = zero;
-    __m128i left = zero;
-    __m128i row = zero;
-    size += 4;
-    while (size > 4) {
-        upLeft = up;
-        up = _mm_unpacklo_epi8(unfilter_load4(prev), zero);
-        left = row;
-        row = _mm_unpacklo_epi8(unfilter_load4(src), zero);
-        const __m128i pa = _mm_sub_epi16(up, upLeft);
-        const __m128i pb = _mm_sub_epi16(left, upLeft);
-        const __m128i pc = _mm_add_epi16(pa, pb);
-        const __m128i absA = unfilter_abs16(pa);
-        const __m128i absB = unfilter_abs16(pb);
-        const __m128i absC = unfilter_abs16(pc);
-        const __m128i smallest =
-            _mm_min_epi16(absC, _mm_min_epi16(absA, absB));
-        const __m128i nearest = unfilter_select(
-            _mm_cmpeq_epi16(smallest, absA), left,
-            unfilter_select(_mm_cmpeq_epi16(smallest, absB), up, upLeft));
-        row = _mm_add_epi8(row, nearest);
-        unfilter_store4(dst, _mm_packus_epi16(row, row));
-        src += 4;
-        dst += 4;
-        prev += 4;
-        size -= 4;
-    }
-}
-
-void
-unfilter_up_sse2(uint8_t* dst,
-                 const uint8_t* src,
-                 const uint8_t* prev,
-                 size_t size)
-{
-    size_t x = 0;
-    for (; x + 16 <= size; x += 16) {
-        const __m128i a = _mm_loadu_si128(
-            reinterpret_cast<const __m128i*>(src + x));
-        const __m128i b = _mm_loadu_si128(
-            reinterpret_cast<const __m128i*>(prev + x));
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + x),
-                         _mm_add_epi8(a, b));
-    }
-    for (; x < size; ++x) {
-        dst[x] = static_cast<uint8_t>(src[x] + prev[x]);
-    }
-}
-
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((target("avx2")))
-void
-unfilter_up_avx2(uint8_t* dst,
-                 const uint8_t* src,
-                 const uint8_t* prev,
-                 size_t size)
-{
-    size_t x = 0;
-    for (; x + 32 <= size; x += 32) {
-        const __m256i a = _mm256_loadu_si256(
-            reinterpret_cast<const __m256i*>(src + x));
-        const __m256i b = _mm256_loadu_si256(
-            reinterpret_cast<const __m256i*>(prev + x));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + x),
-                            _mm256_add_epi8(a, b));
-    }
-    unfilter_up_sse2(dst + x, src + x, prev + x, size - x);
-}
-#endif  // __GNUC__ || __clang__
-
-enum class SimdLevel
-{
-    Scalar,
-    Sse2,
-    Avx2
-};
-
+// Chunk types whose handlers consume the payload bytes.  fdAT has a separate
+// streaming path, IDAT is read in its own branch, and IEND has no payload.
 bool
-cpu_has_avx2()
+chunk_needs_payload(const std::array<char, 4>& type)
 {
-    unsigned eax = 0;
-    unsigned ebx = 0;
-    unsigned ecx = 0;
-    unsigned edx = 0;
-    // OSXSAVE and AVX must both be present before XGETBV is legal.
-    if (__get_cpuid(1, &eax, &ebx, &ecx, &edx) == 0
-        || (ecx & (1U << 27U)) == 0 || (ecx & (1U << 28U)) == 0) {
-        return false;
-    }
-    unsigned xcr0Low = 0;
-    unsigned xcr0High = 0;
-    __asm__ __volatile__("xgetbv"
-                         : "=a"(xcr0Low), "=d"(xcr0High)
-                         : "c"(0));
-    // XMM (bit 1) and YMM (bit 2) state must be enabled by the OS.
-    if ((xcr0Low & 0x6U) != 0x6U) {
-        return false;
-    }
-    if (__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) == 0) {
-        return false;
-    }
-    return (ebx & (1U << 5U)) != 0;
-}
-
-SimdLevel
-simd_level()
-{
-    static const SimdLevel level =
-        cpu_has_avx2() ? SimdLevel::Avx2 : SimdLevel::Sse2;
-    return level;
-}
-#endif  // PIBP_X86_SIMD
-
-#if defined(PIBP_NEON)
-// One pixel (3 or 4 bytes) at a time.  AArch64 always has Advanced SIMD, so
-// no runtime dispatch is needed.
-uint8x8_t
-unfilter_load4_neon(const void* p)
-{
-    uint32_t value = 0;
-    std::memcpy(&value, p, sizeof(value));
-    return vreinterpret_u8_u32(vdup_n_u32(value));
-}
-
-uint8x8_t
-unfilter_load3_neon(const void* p)
-{
-    uint32_t value = 0;
-    std::memcpy(&value, p, 3);
-    return vreinterpret_u8_u32(vdup_n_u32(value));
-}
-
-void
-unfilter_store3_neon(void* p, uint8x8_t value)
-{
-    const uint32_t packed =
-        vget_lane_u32(vreinterpret_u32_u8(value), 0);
-    std::memcpy(p, &packed, 3);
-}
-
-void
-unfilter_store4_neon(void* p, uint8x8_t value)
-{
-    const uint32_t packed =
-        vget_lane_u32(vreinterpret_u32_u8(value), 0);
-    std::memcpy(p, &packed, 4);
-}
-
-void
-unfilter_sub3_neon(uint8_t* dst, const uint8_t* src, size_t size)
-{
-    uint8x8_t previous = vdup_n_u8(0);
-    while (size >= 4) {
-        previous = vadd_u8(unfilter_load4_neon(src), previous);
-        unfilter_store3_neon(dst, previous);
-        src += 3;
-        dst += 3;
-        size -= 3;
-    }
-    if (size != 0) {
-        previous = vadd_u8(unfilter_load3_neon(src), previous);
-        unfilter_store3_neon(dst, previous);
-    }
-}
-
-void
-unfilter_sub4_neon(uint8_t* dst, const uint8_t* src, size_t size)
-{
-    uint8x8_t previous = vdup_n_u8(0);
-    while (size >= 4) {
-        previous = vadd_u8(unfilter_load4_neon(src), previous);
-        unfilter_store4_neon(dst, previous);
-        src += 4;
-        dst += 4;
-        size -= 4;
-    }
-}
-
-void
-unfilter_avg3_neon(uint8_t* dst,
-                   const uint8_t* src,
-                   const uint8_t* prev,
-                   size_t size)
-{
-    uint8x8_t previous = vdup_n_u8(0);
-    while (size >= 4) {
-        const uint8x8_t up = unfilter_load4_neon(prev);
-        const uint8x8_t row = unfilter_load4_neon(src);
-        previous = vadd_u8(row, vhadd_u8(previous, up));
-        unfilter_store3_neon(dst, previous);
-        src += 3;
-        dst += 3;
-        prev += 3;
-        size -= 3;
-    }
-    if (size != 0) {
-        const uint8x8_t up = unfilter_load3_neon(prev);
-        const uint8x8_t row = unfilter_load3_neon(src);
-        unfilter_store3_neon(dst, vadd_u8(row, vhadd_u8(previous, up)));
-    }
-}
-
-void
-unfilter_avg4_neon(uint8_t* dst,
-                   const uint8_t* src,
-                   const uint8_t* prev,
-                   size_t size)
-{
-    uint8x8_t previous = vdup_n_u8(0);
-    while (size >= 4) {
-        const uint8x8_t up = unfilter_load4_neon(prev);
-        const uint8x8_t row = unfilter_load4_neon(src);
-        previous = vadd_u8(row, vhadd_u8(previous, up));
-        unfilter_store4_neon(dst, previous);
-        src += 4;
-        dst += 4;
-        prev += 4;
-        size -= 4;
-    }
-}
-
-void
-unfilter_paeth3_neon(uint8_t* dst,
-                     const uint8_t* src,
-                     const uint8_t* prev,
-                     size_t size)
-{
-    const int16x8_t zero = vdupq_n_s16(0);
-    int16x8_t upLeft = zero;
-    int16x8_t up = zero;
-    int16x8_t left = zero;
-    int16x8_t row = zero;
-    auto step = [&](const uint8x8_t nextUp, const uint8x8_t nextRow) {
-        upLeft = up;
-        up = vreinterpretq_s16_u16(vmovl_u8(nextUp));
-        left = row;
-        const int16x8_t pa = vsubq_s16(up, upLeft);
-        const int16x8_t pb = vsubq_s16(left, upLeft);
-        const int16x8_t pc = vaddq_s16(pa, pb);
-        const int16x8_t absA = vabsq_s16(pa);
-        const int16x8_t absB = vabsq_s16(pb);
-        const int16x8_t absC = vabsq_s16(pc);
-        const int16x8_t smallest =
-            vminq_s16(absC, vminq_s16(absA, absB));
-        const uint16x8_t pickA = vceqq_s16(smallest, absA);
-        const uint16x8_t pickB = vceqq_s16(smallest, absB);
-        const int16x8_t nearest = vbslq_s16(
-            pickA, left, vbslq_s16(pickB, up, upLeft));
-        const uint8x8_t predictor =
-            vmovn_u16(vreinterpretq_u16_s16(nearest));
-        row = vreinterpretq_s16_u16(
-            vmovl_u8(vadd_u8(nextRow, predictor)));
-    };
-    while (size >= 4) {
-        step(unfilter_load4_neon(prev), unfilter_load4_neon(src));
-        unfilter_store3_neon(dst, vmovn_u16(vreinterpretq_u16_s16(row)));
-        src += 3;
-        dst += 3;
-        prev += 3;
-        size -= 3;
-    }
-    if (size != 0) {
-        step(unfilter_load3_neon(prev), unfilter_load3_neon(src));
-        unfilter_store3_neon(dst, vmovn_u16(vreinterpretq_u16_s16(row)));
-    }
-}
-
-void
-unfilter_paeth4_neon(uint8_t* dst,
-                     const uint8_t* src,
-                     const uint8_t* prev,
-                     size_t size)
-{
-    const int16x8_t zero = vdupq_n_s16(0);
-    int16x8_t upLeft = zero;
-    int16x8_t up = zero;
-    int16x8_t left = zero;
-    int16x8_t row = zero;
-    while (size >= 4) {
-        upLeft = up;
-        up = vreinterpretq_s16_u16(vmovl_u8(unfilter_load4_neon(prev)));
-        left = row;
-        const int16x8_t pa = vsubq_s16(up, upLeft);
-        const int16x8_t pb = vsubq_s16(left, upLeft);
-        const int16x8_t pc = vaddq_s16(pa, pb);
-        const int16x8_t absA = vabsq_s16(pa);
-        const int16x8_t absB = vabsq_s16(pb);
-        const int16x8_t absC = vabsq_s16(pc);
-        const int16x8_t smallest =
-            vminq_s16(absC, vminq_s16(absA, absB));
-        const uint16x8_t pickA = vceqq_s16(smallest, absA);
-        const uint16x8_t pickB = vceqq_s16(smallest, absB);
-        const int16x8_t nearest = vbslq_s16(
-            pickA, left, vbslq_s16(pickB, up, upLeft));
-        const uint8x8_t predictor =
-            vmovn_u16(vreinterpretq_u16_s16(nearest));
-        row = vreinterpretq_s16_u16(
-            vmovl_u8(vadd_u8(unfilter_load4_neon(src), predictor)));
-        unfilter_store4_neon(dst, vmovn_u16(vreinterpretq_u16_s16(row)));
-        src += 4;
-        dst += 4;
-        prev += 4;
-        size -= 4;
-    }
-}
-
-void
-unfilter_up_neon(uint8_t* dst,
-                 const uint8_t* src,
-                 const uint8_t* prev,
-                 size_t size)
-{
-    size_t x = 0;
-    for (; x + 16 <= size; x += 16) {
-        const uint8x16_t a = vld1q_u8(src + x);
-        const uint8x16_t b = vld1q_u8(prev + x);
-        vst1q_u8(dst + x, vaddq_u8(a, b));
-    }
-    for (; x < size; ++x) {
-        dst[x] = static_cast<uint8_t>(src[x] + prev[x]);
-    }
-}
-#endif  // PIBP_NEON
-
-template <size_t Bpp>
-void
-unfilter_scalar_row(uint8_t filter,
-                    const uint8_t* src,
-                    const uint8_t* prev,
-                    size_t rowBytes,
-                    uint8_t* dst,
-                    size_t bpp)
-{
-    const size_t pixel = Bpp == 0 ? bpp : Bpp;
-    switch (filter) {
-        case 0:
-            std::memcpy(dst, src, rowBytes);
-            break;
-        case 1:
-            for (size_t x = 0; x < rowBytes; ++x) {
-                const uint8_t left = x >= pixel ? dst[x - pixel] : 0;
-                dst[x] = static_cast<uint8_t>(src[x] + left);
-            }
-            break;
-        case 2:
-            if (prev == nullptr) {
-                std::memcpy(dst, src, rowBytes);
-                break;
-            }
-            for (size_t x = 0; x < rowBytes; ++x) {
-                dst[x] = static_cast<uint8_t>(src[x] + prev[x]);
-            }
-            break;
-        case 3:
-            if (prev == nullptr) {
-                for (size_t x = 0; x < rowBytes; ++x) {
-                    const uint8_t left = x >= pixel ? dst[x - pixel] : 0;
-                    dst[x] = static_cast<uint8_t>(src[x] + (left >> 1));
-                }
-                break;
-            }
-            for (size_t x = 0; x < rowBytes; ++x) {
-                const uint8_t left = x >= pixel ? dst[x - pixel] : 0;
-                dst[x] = static_cast<uint8_t>(src[x]
-                    + static_cast<uint8_t>((static_cast<unsigned>(left)
-                                            + static_cast<unsigned>(prev[x])) / 2U));
-            }
-            break;
-        case 4:
-            if (prev == nullptr) {
-                for (size_t x = 0; x < rowBytes; ++x) {
-                    const uint8_t left = x >= pixel ? dst[x - pixel] : 0;
-                    dst[x] = static_cast<uint8_t>(src[x] + left);
-                }
-                break;
-            }
-            for (size_t x = 0; x < rowBytes; ++x) {
-                const uint8_t left = x >= pixel ? dst[x - pixel] : 0;
-                const uint8_t upLeft = x >= pixel ? prev[x - pixel] : 0;
-                dst[x] = static_cast<uint8_t>(
-                    src[x] + paeth(left, prev[x], upLeft));
-            }
-            break;
-        default:
-            throw std::runtime_error("invalid PNG row filter");
-    }
-}
-
-template <size_t Bpp>
-void
-unfilter_row(uint8_t filter,
-             const uint8_t* src,
-             const uint8_t* prev,
-             size_t rowBytes,
-             uint8_t* dst,
-             size_t bpp)
-{
-#if defined(PIBP_X86_SIMD)
-    const SimdLevel simd = simd_level();
-    const bool usePaethSimd =
-        (simd != SimdLevel::Scalar) && (bpp == 3 || bpp == 4);
-#endif
-    if (filter == 0) {
-        std::memcpy(dst, src, rowBytes);
-        return;
-    }
-#if defined(PIBP_X86_SIMD)
-    if (filter == 1 && usePaethSimd) {
-        if (bpp == 3) {
-            unfilter_sub3(dst, src, rowBytes);
-        } else {
-            unfilter_sub4(dst, src, rowBytes);
-        }
-        return;
-    }
-    if (filter == 2 && prev != nullptr) {
-        if (simd == SimdLevel::Avx2) {
-            unfilter_up_avx2(dst, src, prev, rowBytes);
-        } else {
-            unfilter_up_sse2(dst, src, prev, rowBytes);
-        }
-        return;
-    }
-    if (filter == 3 && prev != nullptr && usePaethSimd) {
-        if (bpp == 3) {
-            unfilter_avg3(dst, src, prev, rowBytes);
-        } else {
-            unfilter_avg4(dst, src, prev, rowBytes);
-        }
-        return;
-    }
-    if (filter == 4 && usePaethSimd) {
-        if (prev == nullptr) {
-            if (bpp == 3) {
-                unfilter_sub3(dst, src, rowBytes);
-            } else {
-                unfilter_sub4(dst, src, rowBytes);
-            }
-        } else if (bpp == 3) {
-            unfilter_paeth3(dst, src, prev, rowBytes);
-        } else {
-            unfilter_paeth4(dst, src, prev, rowBytes);
-        }
-        return;
-    }
-#elif defined(PIBP_NEON)
-    const bool usePixelSimd = bpp == 3 || bpp == 4;
-    if (filter == 1 && usePixelSimd) {
-        if (bpp == 3) {
-            unfilter_sub3_neon(dst, src, rowBytes);
-        } else {
-            unfilter_sub4_neon(dst, src, rowBytes);
-        }
-        return;
-    }
-    if (filter == 2 && prev != nullptr) {
-        unfilter_up_neon(dst, src, prev, rowBytes);
-        return;
-    }
-    if (filter == 3 && prev != nullptr && usePixelSimd) {
-        if (bpp == 3) {
-            unfilter_avg3_neon(dst, src, prev, rowBytes);
-        } else {
-            unfilter_avg4_neon(dst, src, prev, rowBytes);
-        }
-        return;
-    }
-    if (filter == 4 && usePixelSimd) {
-        if (prev == nullptr) {
-            if (bpp == 3) {
-                unfilter_sub3_neon(dst, src, rowBytes);
-            } else {
-                unfilter_sub4_neon(dst, src, rowBytes);
-            }
-        } else if (bpp == 3) {
-            unfilter_paeth3_neon(dst, src, prev, rowBytes);
-        } else {
-            unfilter_paeth4_neon(dst, src, prev, rowBytes);
-        }
-        return;
-    }
-#endif
-    unfilter_scalar_row<Bpp>(filter, src, prev, rowBytes, dst, bpp);
-}
-
-template <size_t Bpp>
-void
-unfilter_rows(const uint8_t* filtered,
-              size_t rowBytes,
-              uint32_t height,
-              uint8_t* raw,
-              size_t bpp)
-{
-    const size_t stride = rowBytes + 1;
-    for (uint32_t y = 0; y < height; ++y) {
-        const uint8_t* src = filtered + static_cast<size_t>(y) * stride;
-        const uint8_t filter = src[0];
-        src += 1;
-        uint8_t* dst = raw + static_cast<size_t>(y) * rowBytes;
-        const uint8_t* prev = y == 0 ? nullptr : dst - rowBytes;
-        unfilter_row<Bpp>(filter, src, prev, rowBytes, dst, bpp);
-    }
-}
-
-template <size_t Bpp>
-void
-unfilter_rows_block(const uint8_t* filtered,
-                    size_t rowBytes,
-                    uint32_t rows,
-                    uint8_t* raw,
-                    uint8_t bpp,
-                    const uint8_t* firstPrev)
-{
-    const size_t stride = rowBytes + 1;
-    for (uint32_t y = 0; y < rows; ++y) {
-        const uint8_t* src = filtered + static_cast<size_t>(y) * stride;
-        const uint8_t filter = src[0];
-        src += 1;
-        uint8_t* dst = raw + static_cast<size_t>(y) * rowBytes;
-        const uint8_t* prev = y == 0 ? firstPrev : dst - rowBytes;
-        unfilter_row<Bpp>(filter, src, prev, rowBytes, dst, bpp);
-    }
-}
-
-void
-unfilter_rows_block_dispatch(const uint8_t* filtered,
-                             size_t rowBytes,
-                             uint32_t rows,
-                             uint8_t* raw,
-                             uint8_t bpp,
-                             const uint8_t* firstPrev)
-{
-    switch (bpp) {
-        case 1:
-            unfilter_rows_block<1>(filtered, rowBytes, rows, raw, bpp,
-                                   firstPrev);
-            break;
-        case 2:
-            unfilter_rows_block<2>(filtered, rowBytes, rows, raw, bpp,
-                                   firstPrev);
-            break;
-        case 3:
-            unfilter_rows_block<3>(filtered, rowBytes, rows, raw, bpp,
-                                   firstPrev);
-            break;
-        case 4:
-            unfilter_rows_block<4>(filtered, rowBytes, rows, raw, bpp,
-                                   firstPrev);
-            break;
-        default:
-            unfilter_rows_block<0>(filtered, rowBytes, rows, raw, bpp,
-                                   firstPrev);
-            break;
-    }
-}
-
-void
-unfilter(const uint8_t* filtered,
-         size_t rowBytes,
-         uint32_t height,
-         uint8_t bytesPerPixel,
-         uint8_t* raw)
-{
-    switch (bytesPerPixel) {
-        case 1:
-            unfilter_rows<1>(filtered, rowBytes, height, raw, bytesPerPixel);
-            break;
-        case 2:
-            unfilter_rows<2>(filtered, rowBytes, height, raw, bytesPerPixel);
-            break;
-        case 3:
-            unfilter_rows<3>(filtered, rowBytes, height, raw, bytesPerPixel);
-            break;
-        case 4:
-            unfilter_rows<4>(filtered, rowBytes, height, raw, bytesPerPixel);
-            break;
-        default:
-            // 16-bit RGB/RGBA (bpp 6/8) and any unexpected value keep the
-            // runtime path; specializing them was not faster.
-            unfilter_rows<0>(filtered, rowBytes, height, raw, bytesPerPixel);
-            break;
-    }
+    return type_is(type, "IHDR") || type_is(type, "PLTE")
+        || type_is(type, "tRNS") || type_is(type, "piBP")
+        || type_is(type, "acTL") || type_is(type, "fcTL");
 }
 
 void
@@ -993,18 +213,6 @@ scatter_pass_raw(const uint8_t* passRaw,
     }
 }
 
-void
-scatter_pass(const std::vector<uint8_t>& passRaw,
-             const PassLayout& pass,
-             uint8_t bitDepth,
-             size_t pixelBytes,
-             size_t rowBytes,
-             std::vector<uint8_t>& raw)
-{
-    scatter_pass_raw(passRaw.data(), pass, bitDepth, pixelBytes, rowBytes,
-                     raw.data());
-}
-
 // Inflate and unfilter one image or frame incrementally.  Rows are produced
 // into a single filtered-row buffer, unfiltered against the previous output
 // row, and never retained as a whole filtered raster.  For Adam7 data the
@@ -1031,7 +239,6 @@ public:
     {
         height_ = height;
         bitDepth_ = bitDepth;
-        channels_ = channels;
         interlace_ = interlace;
         raw_ = raw;
         const uint64_t bitsPerPixel =
@@ -1043,6 +250,9 @@ public:
             std::max<uint64_t>(1, (bitsPerPixel + 7U) / 8U));
 
         size_t maxRowLimit = rowBytes_ + 1;
+        passIndex_ = 0;
+        py_ = 0;
+        rowLimit_ = 0;
         if (interlace_ != 0) {
             passes_ = adam7_layout(width, height, bitDepth, channels);
             size_t maxPass = 0;
@@ -1057,8 +267,9 @@ public:
                 expected_ += static_cast<uint64_t>(pass.height)
                     * (static_cast<uint64_t>(pass.rowBytes) + 1U);
             }
-            if (maxPass != 0) {
+            if (maxPass > passRawCapacity_) {
                 passRaw_.reset(new uint8_t[maxPass]);
+                passRawCapacity_ = maxPass;
             }
             advancePass();
         } else {
@@ -1072,11 +283,22 @@ public:
         if (maxRowLimit > std::numeric_limits<uInt>::max()) {
             throw std::runtime_error("PNG row is too large");
         }
-        row_.resize(std::max<size_t>(BLOCK_BYTES, maxRowLimit));
-        if (inflateInit(&zs_) != Z_OK) {
+        const size_t rowSize = std::max<size_t>(BLOCK_BYTES, maxRowLimit);
+        if (row_.size() < rowSize) {
+            row_.resize(rowSize);
+        }
+        if (!inited_) {
+            if (inflateInit(&zs_) != Z_OK) {
+                throw std::runtime_error("cannot initialize zlib");
+            }
+            inited_ = true;
+        } else if (inflateReset(&zs_) != Z_OK) {
             throw std::runtime_error("cannot initialize zlib");
         }
-        inited_ = true;
+        done_ = false;
+        failed_ = false;
+        trailing_ = false;
+        filled_ = 0;
     }
 
     void feed(const uint8_t* data, size_t size)
@@ -1250,7 +472,7 @@ public:
     }
 
 private:
-    static constexpr size_t BLOCK_BYTES = 256U * 1024U;
+    static constexpr size_t BLOCK_BYTES = 256ULL * 1024U;
 
     void fail()
     {
@@ -1317,9 +539,8 @@ private:
             const uint8_t* firstPrev = py_ == 0 ? nullptr
                 : passRaw_.get()
                     + static_cast<size_t>(py_ - 1) * pass.rowBytes;
-            unfilter_rows_block_dispatch(
-                row_.data(), pass.rowBytes, static_cast<uint32_t>(rows), dst,
-                bpp_, firstPrev);
+            unfilter_rows(row_.data(), pass.rowBytes,
+                          static_cast<uint32_t>(rows), dst, bpp_, firstPrev);
             py_ += static_cast<uint32_t>(rows);
             if (py_ == pass.height) {
                 scatter_pass_raw(passRaw_.get(), pass, bitDepth_, pixelBytes_,
@@ -1335,7 +556,7 @@ private:
             uint8_t* dst = raw_ + static_cast<size_t>(py_) * rowBytes_;
             const uint8_t* firstPrev = py_ == 0 ? nullptr
                 : raw_ + static_cast<size_t>(py_ - 1) * rowBytes_;
-            unfilter_rows_block_dispatch(
+            unfilter_rows(
                 row_.data(), rowBytes_, static_cast<uint32_t>(rows), dst,
                 bpp_, firstPrev);
             py_ += static_cast<uint32_t>(rows);
@@ -1352,7 +573,6 @@ private:
     size_t rowBytes_{ 0 };
     size_t pixelBytes_{ 0 };
     uint8_t bitDepth_{ 8 };
-    uint8_t channels_{ 0 };
     uint8_t bpp_{ 1 };
     uint8_t interlace_{ 0 };
     uint8_t* raw_{ nullptr };
@@ -1364,7 +584,15 @@ private:
     size_t filled_{ 0 };
     std::vector<uint8_t> row_;
     std::unique_ptr<uint8_t[]> passRaw_;
+    size_t passRawCapacity_{ 0 };
 };
+
+struct FrameDecoderState
+{
+    RawDecompressor decompressor;
+    RowInflate inflate;
+};
+
 struct PibpEntry
 {
     uint64_t offset{ 0 };
@@ -1420,7 +648,8 @@ decode_frame_rectangle(const std::vector<uint8_t>& compressed,
                        uint8_t bitDepth,
                        uint8_t channels,
                        uint8_t interlace,
-                       std::vector<uint8_t>& raw)
+                       std::vector<uint8_t>& raw,
+                       FrameDecoderState& state)
 {
     const uint64_t bitsPerPixel = static_cast<uint64_t>(channels) * bitDepth;
     const uint64_t rowBits = static_cast<uint64_t>(width) * bitsPerPixel;
@@ -1444,20 +673,249 @@ decode_frame_rectangle(const std::vector<uint8_t>& compressed,
         throw std::runtime_error("APNG frame is too large");
     }
 
+    const bool bufferedFrame = interlace == 0 && !compressed.empty()
+        && static_cast<uint64_t>(compressed.size()) * 16U
+            <= static_cast<uint64_t>(filteredSize) * 15U;
+    if (bufferedFrame) {
+        // Decode genuinely compressed frame streams in place, like the
+        // buffered default image path.  Stored/weakly compressed frames have
+        // less memory traffic through the streaming row decoder.
+        std::vector<uint8_t> buffer(filteredSize);
+        size_t actualIn = 0;
+        size_t actualOut = 0;
+        const RawDecompressor::ZlibStatus status =
+            state.decompressor.decompress_zlib(
+                compressed.data(), compressed.size(), buffer.data(),
+                filteredSize, actualIn, actualOut);
+        if (status == RawDecompressor::ZlibStatus::InsufficientSpace) {
+            throw std::runtime_error(
+                "PNG image data is larger than IHDR declares");
+        }
+        if (status != RawDecompressor::ZlibStatus::Ok) {
+            throw std::runtime_error("corrupt PNG image data");
+        }
+        if (actualOut != filteredSize) {
+            throw std::runtime_error("PNG image data size does not match IHDR");
+        }
+        if (actualIn != compressed.size()) {
+            throw std::runtime_error("trailing data after PNG image data");
+        }
+        const uint8_t bpp = static_cast<uint8_t>(
+            std::max<uint64_t>(1, (bitsPerPixel + 7U) / 8U));
+        unfilter_rows(buffer.data(), rowBytes, height, buffer.data(), bpp);
+        buffer.resize(rowBytes * static_cast<size_t>(height));
+        raw = std::move(buffer);
+        return;
+    }
+
     raw.assign(rowBytes * static_cast<size_t>(height), 0);
-    RowInflate decoder;
-    decoder.init(width, height, bitDepth, channels, interlace, raw.data());
-    decoder.feed(compressed.data(), compressed.size());
-    decoder.finish();
+    state.inflate.init(width, height, bitDepth, channels, interlace,
+                       raw.data());
+    state.inflate.feed(compressed.data(), compressed.size());
+    state.inflate.finish();
 }
+
+struct FrameDecodeTask
+{
+    size_t index{ 0 };
+    uint32_t width{ 0 };
+    uint32_t height{ 0 };
+    uint8_t bitDepth{ 8 };
+    uint8_t channels{ 0 };
+    uint8_t interlace{ 0 };
+    size_t rawBytes{ 0 };
+    std::vector<uint8_t> compressed;
+};
+
+// Decode independent APNG frame rectangles on worker threads.  Compressed
+// input is queued with a byte budget so streaming input cannot buffer an
+// unbounded number of frames ahead of the decoders.
+class FrameDecodePool
+{
+public:
+    FrameDecodePool(size_t workers,
+                    std::vector<std::vector<uint8_t>>& outputs,
+                    size_t maxPending,
+                    size_t compressedBudget,
+                    size_t workBudget)
+        : outputs_(&outputs),
+          maxPending_(std::max<size_t>(1, maxPending)),
+          budget_(compressedBudget),
+          workBudget_(workBudget)
+    {
+        workers = std::max<size_t>(1, workers);
+        threads_.reserve(workers);
+        try {
+            for (size_t i = 0; i < workers; ++i) {
+                threads_.emplace_back([this]() { run(); });
+            }
+        } catch (...) {
+            stop();
+            throw;
+        }
+    }
+
+    ~FrameDecodePool() { stop(); }
+
+    FrameDecodePool(const FrameDecodePool&) = delete;
+    FrameDecodePool& operator=(const FrameDecodePool&) = delete;
+
+    // Wait until reading `moreBytes` more compressed frame input cannot push
+    // the active compressed buffers over the budget.  A lone oversized frame
+    // is still allowed when no other tasks are pending.
+    void wait_for_read_budget(size_t currentBytes, size_t moreBytes)
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        condition_.wait(lock, [&]() {
+            if (stop_ || failed_) {
+                return true;
+            }
+            if (pendingCount_ == 0) {
+                return true;
+            }
+            if (pendingCount_ >= maxPending_) {
+                return false;
+            }
+            return activeBytes_ + currentBytes + moreBytes <= budget_;
+        });
+    }
+
+    void submit(FrameDecodeTask task)
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        condition_.wait(lock, [&]() {
+            return stop_ || failed_ || pendingCount_ < maxPending_;
+        });
+        if (stop_ || failed_) {
+            return;
+        }
+        activeBytes_ += task.compressed.size();
+        ++pendingCount_;
+        queue_.push_back(std::move(task));
+        lock.unlock();
+        condition_.notify_one();
+    }
+
+    void finish()
+    {
+        std::exception_ptr error;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            condition_.wait(lock, [&]() {
+                return stop_ || pendingCount_ == 0;
+            });
+            error = error_;
+        }
+        if (error) {
+            std::rethrow_exception(error);
+        }
+    }
+
+private:
+    void run()
+    {
+        std::unique_ptr<FrameDecoderState> decoder;
+        for (;;) {
+            FrameDecodeTask task;
+            bool decodeTask = false;
+            bool rawCounted = false;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                condition_.wait(lock, [&]() {
+                    return stop_ || !queue_.empty();
+                });
+                if (stop_) {
+                    break;
+                }
+                task = std::move(queue_.front());
+                queue_.pop_front();
+                condition_.wait(lock, [&]() {
+                    return stop_ || failed_ || activeRawBytes_ == 0
+                        || activeRawBytes_ + activeBytes_
+                            + task.rawBytes <= workBudget_;
+                });
+                if (stop_) {
+                    break;
+                }
+                if (!failed_) {
+                    activeRawBytes_ += task.rawBytes;
+                    rawCounted = true;
+                    decodeTask = true;
+                }
+            }
+            if (decodeTask) {
+                try {
+                    if (!decoder) {
+                        decoder.reset(new FrameDecoderState());
+                    }
+                    decode_frame_rectangle(
+                        task.compressed, task.width, task.height,
+                        task.bitDepth, task.channels, task.interlace,
+                        (*outputs_)[task.index], *decoder);
+                } catch (...) {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    if (!error_) {
+                        error_ = std::current_exception();
+                    }
+                    failed_ = true;
+                }
+            }
+            const size_t bytes = task.compressed.size();
+            std::vector<uint8_t>().swap(task.compressed);
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (rawCounted) {
+                    activeRawBytes_ -= task.rawBytes;
+                }
+                activeBytes_ -= bytes;
+                --pendingCount_;
+            }
+            condition_.notify_all();
+        }
+    }
+
+    void stop()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stop_ = true;
+        }
+        condition_.notify_all();
+        for (std::thread& thread : threads_) {
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+        threads_.clear();
+    }
+
+    std::vector<std::vector<uint8_t>>* outputs_;
+    size_t maxPending_;
+    size_t budget_;
+    size_t workBudget_;
+    std::mutex mutex_;
+    std::condition_variable condition_;
+    std::deque<FrameDecodeTask> queue_;
+    std::vector<std::thread> threads_;
+    size_t pendingCount_{ 0 };
+    size_t activeBytes_{ 0 };
+    size_t activeRawBytes_{ 0 };
+    bool stop_{ false };
+    bool failed_{ false };
+    std::exception_ptr error_;
+};
 
 void
 decode_animation_frames(Image& image,
                         std::vector<std::vector<uint8_t>>& frameData,
                         uint8_t interlace,
-                        uint64_t& totalRaw)
+                        uint64_t& totalRaw,
+                        size_t threads)
 {
     // The caller seeds totalRaw with the default image's raw size.
+    std::vector<size_t> indices;
+    indices.reserve(image.frames.size());
+    std::vector<size_t> rawSizes(image.frames.size(), 0);
     for (size_t i = 0; i < image.frames.size(); ++i) {
         AnimationFrame& frame = image.frames[i];
         if (frame.defaultImage) {
@@ -1477,12 +935,99 @@ decode_animation_frames(Image& image,
             throw std::runtime_error("APNG frames are too large");
         }
         totalRaw += rawSize;
-        decode_frame_rectangle(frameData[i], frame.width, frame.height,
-                               image.bitDepth, image.channels, interlace,
-                               frame.raw);
-        // The compressed frame is no longer needed once its pixels are decoded.
-        frameData[i].clear();
-        frameData[i].shrink_to_fit();
+        rawSizes[i] = static_cast<size_t>(rawSize);
+        indices.push_back(i);
+    }
+    if (indices.empty()) {
+        return;
+    }
+    const size_t workers = std::min(threads, indices.size());
+    if (workers <= 1) {
+        FrameDecoderState decoder;
+        for (size_t i : indices) {
+            AnimationFrame& frame = image.frames[i];
+            decode_frame_rectangle(
+                frameData[i], frame.width, frame.height, image.bitDepth,
+                image.channels, interlace, frame.raw, decoder);
+            // The compressed frame is no longer needed once its pixels are
+            // decoded.
+            frameData[i].clear();
+            frameData[i].shrink_to_fit();
+        }
+        return;
+    }
+    std::vector<std::vector<uint8_t>> decoded(image.frames.size());
+    FrameDecodePool pool(workers, decoded, workers * 2U,
+                         MAX_APNG_FRAME_DECODE_BYTES,
+                         MAX_APNG_FRAME_DECODE_WORK_BYTES);
+    for (size_t i : indices) {
+        AnimationFrame& frame = image.frames[i];
+        FrameDecodeTask task;
+        task.index = i;
+        task.width = frame.width;
+        task.height = frame.height;
+        task.bitDepth = image.bitDepth;
+        task.channels = image.channels;
+        task.interlace = interlace;
+        task.rawBytes = rawSizes[i];
+        task.compressed = std::move(frameData[i]);
+        pool.submit(std::move(task));
+    }
+    pool.finish();
+    for (size_t i : indices) {
+        image.frames[i].raw = std::move(decoded[i]);
+    }
+}
+
+void
+validate_palette_row(const uint8_t* row,
+                     uint32_t width,
+                     uint8_t bitDepth,
+                     uint32_t paletteEntries)
+{
+    if (bitDepth == 8) {
+        for (uint32_t x = 0; x < width; ++x) {
+            if (row[x] >= paletteEntries) {
+                throw std::runtime_error("PNG palette index out of range");
+            }
+        }
+        return;
+    }
+    const unsigned mask = (1U << bitDepth) - 1U;
+    for (uint32_t x = 0; x < width; ++x) {
+        const size_t bit = static_cast<size_t>(x) * bitDepth;
+        const unsigned shift = 8U - bitDepth
+            - static_cast<unsigned>(bit % 8U);
+        const unsigned value = (row[bit / 8U] >> shift) & mask;
+        if (value >= paletteEntries) {
+            throw std::runtime_error("PNG palette index out of range");
+        }
+    }
+}
+
+void
+validate_palette_indices(const Image& image, uint32_t paletteEntries)
+{
+    if (image.colorType != 3) {
+        return;
+    }
+    for (uint32_t y = 0; y < image.height; ++y) {
+        validate_palette_row(
+            image.raw.data() + static_cast<size_t>(y) * image.rowBytes,
+            image.width, image.bitDepth, paletteEntries);
+    }
+    for (const AnimationFrame& frame : image.frames) {
+        if (frame.defaultImage) {
+            continue;
+        }
+        const uint64_t bits = static_cast<uint64_t>(frame.width)
+            * image.channels * image.bitDepth;
+        const size_t rowBytes = static_cast<size_t>((bits + 7U) / 8U);
+        for (uint32_t y = 0; y < frame.height; ++y) {
+            validate_palette_row(
+                frame.raw.data() + static_cast<size_t>(y) * rowBytes,
+                frame.width, image.bitDepth, paletteEntries);
+        }
     }
 }
 
@@ -1511,6 +1056,16 @@ struct PidbDecodeState
     std::unique_ptr<uint8_t[]> filtered;
 };
 
+struct PidbContextDeleter
+{
+    void operator()(pidb_context* context) const
+    {
+        if (context != nullptr) {
+            pidb_context_destroy(context);
+        }
+    }
+};
+
 int
 pidb_decode_worker_init(void** state, uint32_t workerIndex, void* userdata)
 {
@@ -1536,13 +1091,13 @@ pidb_decode_worker_free(void* state, uint32_t workerIndex, void* userdata)
 }
 
 int
-pidb_decode_inflate(const void* input,
-                    size_t inputSize,
-                    void* output,
-                    size_t outputSize,
-                    size_t* actualOutput,
-                    void* workerState,
-                    void* userdata)
+pidb_decode_inflate_impl(const void* input,
+                         size_t inputSize,
+                         void* output,
+                         size_t outputSize,
+                         size_t* actualOutput,
+                         void* workerState,
+                         void* userdata)
 {
     const PidbDecodeContext* context =
         static_cast<const PidbDecodeContext*>(userdata);
@@ -1592,28 +1147,58 @@ pidb_decode_inflate(const void* input,
     if (index != 0 && state->filtered[0] > 1U) {
         return 7;
     }
+    // The unfilter kernels throw on invalid filter bytes, so validate every
+    // row before entering them; throwing from a pidb worker would terminate.
+    const size_t stride = context->rowBytes + 1U;
+    const uint8_t* filtered = state->filtered.get();
+    for (uint32_t r = 0; r < group.rows; ++r) {
+        if (filtered[static_cast<size_t>(r) * stride] > 4U) {
+            return 8;
+        }
+    }
     context->adlers[index] = adler32_bytes(
         0, state->filtered.get(), group.uncompressedSize);
-    unfilter(state->filtered.get(), context->rowBytes, group.rows,
-             context->bytesPerPixel, static_cast<uint8_t*>(output));
+    unfilter_rows(state->filtered.get(), context->rowBytes, group.rows,
+                  static_cast<uint8_t*>(output), context->bytesPerPixel);
     *actualOutput = outputSize;
     return 0;
 }
 
-// Decode a piBP-tagged IDAT stream chunk by chunk.  Non-final chunks are
-// completed with an empty final block, so every group can be inflated and
-// unfiltered independently.  Returns false when the metadata does not exactly
-// match the image; the caller rejects the file.
+int
+pidb_decode_inflate(const void* input,
+                    size_t inputSize,
+                    void* output,
+                    size_t outputSize,
+                    size_t* actualOutput,
+                    void* workerState,
+                    void* userdata)
+{
+    try {
+        return pidb_decode_inflate_impl(input, inputSize, output, outputSize,
+                                        actualOutput, workerState, userdata);
+    } catch (...) {
+        return 8;
+    }
+}
+
+// Decode a piBP-tagged IDAT stream chunk by chunk.  Non-final chunks end at a
+// Z_SYNC_FLUSH boundary; pidb appends an empty final block to each one so every
+// group can be inflated and unfiltered independently.  Returns false when the
+// metadata does not exactly match the image; the caller rejects the file.
 bool
 decode_chunked(const Image& image,
                const std::vector<uint8_t>& compressed,
-               const std::vector<uint32_t>& idatSizes,
+               const std::vector<uint32_t>& chunkSizes,
                const std::vector<uint8_t>& pibpData,
                size_t filteredSize,
                size_t threadLimit,
                std::vector<uint8_t>& raw,
                size_t& chunkCount)
 {
+    const uint32_t height = image.height;
+    const size_t rowBytes = image.rowBytes;
+    const uint8_t bitDepth = image.bitDepth;
+    const uint8_t channels = image.channels;
     PibpInfo info;
     if (!parse_pibp(pibpData, info) || info.total != filteredSize) {
         return false;
@@ -1622,31 +1207,33 @@ decode_chunked(const Image& image,
         return false;
     }
     // The standard zlib header is still at the start of the IDAT payload.
+    // FDICT would require a preset dictionary outside this chunk layout.
     if ((compressed[0] & 0x0FU) != 8U
         || (compressed[0] >> 4U) > 7U
+        || (compressed[1] & 0x20U) != 0U
         || ((static_cast<unsigned>(compressed[0]) << 8U)
             + static_cast<unsigned>(compressed[1])) % 31U != 0U) {
         return false;
     }
     // The metadata is IDAT-aligned: each entry must correspond to exactly one
     // IDAT chunk, with the zlib wrapper on the outer ends.
-    if (idatSizes.size() != info.entries.size()) {
+    if (chunkSizes.size() != info.entries.size()) {
         return false;
     }
-    for (size_t i = 0; i < idatSizes.size(); ++i) {
+    for (size_t i = 0; i < chunkSizes.size(); ++i) {
         uint64_t expected = info.entries[i].compressedSize;
         if (i == 0) {
             expected += 2;
         }
-        if (i + 1 == idatSizes.size()) {
+        if (i + 1 == chunkSizes.size()) {
             expected += 4;
         }
-        if (idatSizes[i] != expected) {
+        if (chunkSizes[i] != expected) {
             return false;
         }
     }
 
-    const size_t stride = image.rowBytes + 1;
+    const size_t stride = rowBytes + 1;
     std::vector<DecodeGroup> groups;
     groups.reserve(info.entries.size());
     uint64_t rows = 0;
@@ -1670,7 +1257,7 @@ decode_chunked(const Image& image,
             return false;
         }
         const uint64_t groupRows = entry.uncompressedSize / stride;
-        if (groupRows > static_cast<uint64_t>(image.height) - rows) {
+        if (groupRows > static_cast<uint64_t>(height) - rows) {
             return false;
         }
         const uint64_t end = entry.offset + entry.compressedSize;
@@ -1688,7 +1275,7 @@ decode_chunked(const Image& image,
         filteredOffset += entry.uncompressedSize;
         compressedOffset = end;
     }
-    if (rows != image.height || filteredOffset != filteredSize
+    if (rows != height || filteredOffset != filteredSize
         || compressedOffset + 4 != compressed.size()) {
         return false;
     }
@@ -1697,17 +1284,17 @@ decode_chunked(const Image& image,
         ? std::min(threadLimit, groups.size()) : 1;
     // Keep the total per-worker filtered buffers bounded even when a single
     // group is very large; otherwise workers * maxGroupSize can dwarf the
-    // image itself.
+    // raster itself.
     if (maxGroupSize != 0) {
         const size_t budget = std::max<size_t>(
             1, MAX_PARALLEL_DECODE_BYTES / maxGroupSize);
         workers = std::min(workers, budget);
     }
     const uint8_t bytesPerPixel = static_cast<uint8_t>(
-        std::max<size_t>(1, (static_cast<size_t>(image.channels) * image.bitDepth
+        std::max<size_t>(1, (static_cast<size_t>(channels) * bitDepth
                              + 7U) / 8U));
     std::vector<uint32_t> adlers(groups.size(), 0);
-    raw.assign(image.rowBytes * static_cast<size_t>(image.height), 0);
+    raw.assign(rowBytes * static_cast<size_t>(height), 0);
 
     std::vector<pidb_block> blocks(groups.size());
     for (size_t i = 0; i < groups.size(); ++i) {
@@ -1717,9 +1304,9 @@ decode_chunked(const Image& image,
         block.input.offset = group.compressedOffset;
         block.input.size = group.compressedSize;
         block.output.offset = static_cast<uint64_t>(group.startRow)
-            * image.rowBytes;
+            * rowBytes;
         block.output.size = static_cast<uint64_t>(group.rows)
-            * image.rowBytes;
+            * rowBytes;
         if (i + 1 < groups.size()) {
             block.flags = PIDB_BLOCK_SYNC_FLUSH;
         }
@@ -1728,7 +1315,7 @@ decode_chunked(const Image& image,
     PidbDecodeContext decodeContext;
     decodeContext.groups = &groups;
     decodeContext.rawBase = raw.data();
-    decodeContext.rowBytes = image.rowBytes;
+    decodeContext.rowBytes = rowBytes;
     decodeContext.bytesPerPixel = bytesPerPixel;
     decodeContext.maxGroupSize = maxGroupSize;
     decodeContext.adlers = adlers.data();
@@ -1746,10 +1333,10 @@ decode_chunked(const Image& image,
     if (pidb_context_create(&config, &pidbContext) != PIDB_OK) {
         return false;
     }
+    std::unique_ptr<pidb_context, PidbContextDeleter> pidbGuard(pidbContext);
     const pidb_result decodeResult = pidb_run(
         pidbContext, compressed.data(), compressed.size(),
         raw.data(), raw.size(), blocks.data(), blocks.size());
-    pidb_context_destroy(pidbContext);
     if (decodeResult != PIDB_OK) {
         return false;
     }
@@ -1767,6 +1354,37 @@ decode_chunked(const Image& image,
     chunkCount = groups.size();
     return true;
 }
+
+
+#ifdef _WIN32
+using FileOffset = int64_t;
+
+int
+file_seek(FILE* stream, FileOffset offset, int origin)
+{
+    return _fseeki64(stream, static_cast<long long>(offset), origin);
+}
+
+FileOffset
+file_tell(FILE* stream)
+{
+    return static_cast<FileOffset>(_ftelli64(stream));
+}
+#else
+using FileOffset = off_t;
+
+int
+file_seek(FILE* stream, FileOffset offset, int origin)
+{
+    return ::fseeko(stream, offset, origin);
+}
+
+FileOffset
+file_tell(FILE* stream)
+{
+    return static_cast<FileOffset>(::ftello(stream));
+}
+#endif
 
 struct FileReader
 {
@@ -1786,12 +1404,13 @@ struct FileReader
         if (size > MAX_INPUT_BYTES) {
             throw std::runtime_error("input is too large");
         }
-        file = std::fopen(path.string().c_str(), "rb");
+        file = _wfopen(path.wstring().c_str(), L"rb");
         if (file == nullptr) {
             throw std::runtime_error("cannot open '" + path.string() + "': "
                                      + std::strerror(errno));
         }
         remaining = size;
+        fileSize = size;
 #else
         // Open without following symlinks and verify the opened descriptor so
         // the path cannot be swapped between the check and the open.
@@ -1801,6 +1420,10 @@ struct FileReader
 #endif
 #ifdef O_NOFOLLOW
         flags |= O_NOFOLLOW;
+#endif
+        // Do not block on a FIFO before fstat() can reject it as non-regular.
+#ifdef O_NONBLOCK
+        flags |= O_NONBLOCK;
 #endif
         const int descriptor = ::open(path.string().c_str(), flags);
         if (descriptor < 0) {
@@ -1836,6 +1459,7 @@ struct FileReader
                                      + std::strerror(saved));
         }
         remaining = static_cast<uint64_t>(info.st_size);
+        fileSize = remaining;
 #endif
     }
 
@@ -1849,15 +1473,83 @@ struct FileReader
     FileReader(const FileReader&) = delete;
     FileReader& operator=(const FileReader&) = delete;
 
+    // Valid piBP metadata sits immediately before IEND, and its entry count
+    // is bounded by the image height.  Check the tail first so ordinary PNGs
+    // do not pay for a chunk-header scan on every IDAT chunk; only a candidate
+    // piBP falls back to the full header scan.
+    bool tail_has_pibp(uint32_t height, uint32_t interlace)
+    {
+        if (fileSize < 24) {
+            return false;
+        }
+        const uint64_t maxEntries = interlace != 0
+            ? static_cast<uint64_t>(MAX_PIBP_ENTRIES)
+            : std::min<uint64_t>(MAX_PIBP_ENTRIES, height);
+        const uint64_t maxPayload = 24ULL + 16ULL * maxEntries;
+        const uint64_t window = std::min<uint64_t>(fileSize, maxPayload + 24ULL);
+        if (window < 16) {
+            return false;
+        }
+        const FileOffset start = file_tell(file);
+        if (start < 0) {
+            throw std::runtime_error("cannot seek input");
+        }
+        std::vector<uint8_t> tail(static_cast<size_t>(window));
+        if (file_seek(file, static_cast<FileOffset>(fileSize - window),
+                      SEEK_SET) != 0) {
+            throw std::runtime_error("cannot seek input");
+        }
+        const size_t got = std::fread(tail.data(), 1, tail.size(), file);
+        const bool readError = std::ferror(file) != 0;
+        if (file_seek(file, start, SEEK_SET) != 0) {
+            throw std::runtime_error("cannot rewind input");
+        }
+        if (got != tail.size()) {
+            if (readError) {
+                throw std::runtime_error("cannot read input");
+            }
+            return false;
+        }
+        // If the file does not end with a normal IEND, retain the full header
+        // scan so malformed/trailing-data errors stay exactly as before.
+        if (tail.size() < 12
+            || load_be32(tail.data() + tail.size() - 12) != 0
+            || std::memcmp(tail.data() + tail.size() - 8, "IEND", 4) != 0) {
+            return true;
+        }
+        const uint64_t base = fileSize - window;
+        const uint64_t iendStart = fileSize - 12;
+        for (size_t i = 4; i + 4 <= tail.size(); ++i) {
+            if (std::memcmp(tail.data() + i, "piBP", 4) != 0) {
+                continue;
+            }
+            const uint64_t typePosition = base + i;
+            const uint64_t length = load_be32(tail.data() + i - 4);
+            if (typePosition - 4 + 12 + length == iendStart) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // Scan chunk headers to find a trailing piBP without reading chunk data.
     // The input is a regular file, so the position can be restored exactly.
-    bool has_pibp()
+    bool has_pibp(uint32_t height,
+                  uint32_t interlace,
+                  uint64_t* idatBytes = nullptr)
     {
-        const long start = std::ftell(file);
+        if (!tail_has_pibp(height, interlace)) {
+            if (idatBytes != nullptr) {
+                *idatBytes = 0;
+            }
+            return false;
+        }
+        const FileOffset start = file_tell(file);
         if (start < 0) {
             throw std::runtime_error("cannot seek input");
         }
         uint64_t left = remaining;
+        uint64_t idatTotal = 0;
         bool found = false;
         while (left >= 12) {
             uint8_t header[8];
@@ -1876,16 +1568,25 @@ struct FileReader
                 found = true;
                 break;
             }
-            if (std::fseek(file, static_cast<long>(length) + 4, SEEK_CUR) != 0) {
+            if (std::memcmp(header + 4, "IDAT", 4) == 0) {
+                idatTotal += length;
+            }
+            if (file_seek(file, static_cast<FileOffset>(length) + 4,
+                          SEEK_CUR) != 0) {
                 throw std::runtime_error("cannot seek input");
             }
             left -= static_cast<uint64_t>(length) + 4U;
         }
-        if (std::fseek(file, start, SEEK_SET) != 0) {
+        if (file_seek(file, start, SEEK_SET) != 0) {
             throw std::runtime_error("cannot rewind input");
+        }
+        if (idatBytes != nullptr) {
+            *idatBytes = idatTotal;
         }
         return found;
     }
+
+    uint64_t total_size() const { return fileSize; }
 
     void read_exact(void* data, size_t size, const char* what)
     {
@@ -1900,6 +1601,7 @@ struct FileReader
 
     FILE* file{ nullptr };
     uint64_t remaining{ 0 };
+    uint64_t fileSize{ 0 };
 };
 
 }  // namespace
@@ -1937,19 +1639,47 @@ read_png(const fs::path& path, const ReadOptions& options)
     bool currentFrameHasData = false;
     uint64_t ancillaryBytes = 0;
     size_t chunkCount = 0;
-    std::array<PassLayout, 7> passes{};
     uint64_t filteredSize = 0;
 
-    // piBP lives after IDAT, so scan the headers once to decide whether the
-    // IDAT stream must be buffered for parallel decoding.  Without piBP the
-    // image can be inflated and unfiltered as the chunks are read.
-    const bool bufferedPibp = reader.has_pibp();
+    // piBP lives after IDAT, so detect it before decoding to decide whether
+    // the IDAT stream must be buffered for parallel decoding.  The IHDR block
+    // performs the tail check once the image height is known.
+    uint64_t scannedIdatBytes = 0;
+    bool bufferedPibp = false;
     std::unique_ptr<RowInflate> streamDecoder;
+    bool bufferedDecodeCandidate = false;
+    bool bufferedDecode = false;
+    // IDAT setup is delayed until the first IDAT chunk so APNG metadata and
+    // the header memory estimate select buffered or streaming decode.
     uint64_t idatBytes = 0;
     uint64_t animationRawBytes = 0;
     uint64_t animationCompressedBytes = 0;
+    const size_t decodeThreads = thread_count(options.threads);
+    // decodedFrames must outlive framePool because workers write into it.
+    std::vector<std::vector<uint8_t>> decodedFrames;
+    std::unique_ptr<FrameDecodePool> framePool;
+    size_t framePoolWorkers = 0;
+    std::unique_ptr<FrameDecoderState> singleFrameDecoder;
+    std::array<uint8_t, 64ULL * 1024U> readBuffer;
 
-    auto decode_pending_frame = [&](size_t index) {
+    auto read_discard = [&](size_t size, uint32_t& crc) {
+        while (size != 0) {
+            const size_t count = std::min<size_t>(size, readBuffer.size());
+            reader.read_exact(readBuffer.data(), count, "chunk data");
+            crc = crc32_bytes(crc, readBuffer.data(), count);
+            size -= count;
+        }
+    };
+
+    auto start_stream_decoder = [&]() {
+        image.raw.resize(static_cast<size_t>(image.rowBytes) * image.height);
+        animationRawBytes = image.raw.size();
+        streamDecoder.reset(new RowInflate);
+        streamDecoder->init(image.width, image.height, image.bitDepth,
+                            image.channels, image.interlace, image.raw.data());
+    };
+
+    auto submit_pending_frame = [&](size_t index) {
         AnimationFrame& frame = image.frames[index];
         const uint64_t bitsPerPixel =
             static_cast<uint64_t>(image.channels) * image.bitDepth;
@@ -1962,11 +1692,42 @@ read_png(const fs::path& path, const ReadOptions& options)
             throw std::runtime_error("APNG frames are too large");
         }
         animationRawBytes += rawSize;
-        decode_frame_rectangle(frameData[index], frame.width, frame.height,
-                               image.bitDepth, image.channels, image.interlace,
-                               frame.raw);
+        if (decodeThreads <= 1) {
+            if (!singleFrameDecoder) {
+                singleFrameDecoder.reset(new FrameDecoderState());
+            }
+            decode_frame_rectangle(
+                frameData[index], frame.width, frame.height,
+                image.bitDepth, image.channels, image.interlace,
+                frame.raw, *singleFrameDecoder);
+            frameData[index].clear();
+            frameData[index].shrink_to_fit();
+            return;
+        }
+        if (!framePool) {
+            decodedFrames.resize(image.animationFrames);
+            size_t expectedFrames = image.animationFrames;
+            if (haveDefaultFctl && expectedFrames != 0) {
+                --expectedFrames;
+            }
+            expectedFrames = std::max<size_t>(1, expectedFrames);
+            framePoolWorkers = std::min(decodeThreads, expectedFrames);
+            framePool.reset(new FrameDecodePool(
+                framePoolWorkers, decodedFrames, framePoolWorkers * 2U,
+                MAX_APNG_FRAME_DECODE_BYTES,
+                MAX_APNG_FRAME_DECODE_WORK_BYTES));
+        }
+        FrameDecodeTask task;
+        task.index = index;
+        task.width = frame.width;
+        task.height = frame.height;
+        task.bitDepth = image.bitDepth;
+        task.channels = image.channels;
+        task.interlace = image.interlace;
+        task.rawBytes = static_cast<size_t>(rawSize);
+        task.compressed = std::move(frameData[index]);
         frameData[index].clear();
-        frameData[index].shrink_to_fit();
+        framePool->submit(std::move(task));
     };
 
     while (!sawEnd) {
@@ -1988,6 +1749,9 @@ read_png(const fs::path& path, const ReadOptions& options)
             throw std::runtime_error("PNG chunk after piBP");
         }
         uint32_t crc = crc32_bytes(0, chunk.type.data(), chunk.type.size());
+        bool fdatStored = false;
+        bool fdatHasSequence = false;
+        uint32_t fdatSequence = 0;
 
         if (type_is(chunk.type, "IDAT")) {
             if (!haveHeader) {
@@ -1997,19 +1761,30 @@ read_png(const fs::path& path, const ReadOptions& options)
                 throw std::runtime_error("non-consecutive PNG IDAT chunks");
             }
             sawIdat = true;
+            if (!bufferedPibp && !streamDecoder && !bufferedDecode) {
+                // acTL must precede IDAT, so image.animated is final here.
+                if (bufferedDecodeCandidate && !image.animated) {
+                    bufferedDecode = true;
+                    compressed.reserve(static_cast<size_t>(
+                        std::min<uint64_t>(reader.total_size(),
+                                           MAX_COMPRESSED_BYTES)));
+                } else {
+                    start_stream_decoder();
+                }
+            }
             if (streamDecoder) {
                 if (idatBytes + static_cast<uint64_t>(length)
                     > MAX_COMPRESSED_BYTES) {
                     throw std::runtime_error("PNG compressed data is too large");
                 }
                 idatBytes += length;
-                std::array<uint8_t, 64U * 1024U> buffer;
                 size_t left = length;
                 while (left != 0) {
-                    const size_t count = std::min<size_t>(left, buffer.size());
-                    reader.read_exact(buffer.data(), count, "IDAT data");
-                    crc = crc32_bytes(crc, buffer.data(), count);
-                    streamDecoder->feed(buffer.data(), count);
+                    const size_t count =
+                        std::min<size_t>(left, readBuffer.size());
+                    reader.read_exact(readBuffer.data(), count, "IDAT data");
+                    crc = crc32_bytes(crc, readBuffer.data(), count);
+                    streamDecoder->feed(readBuffer.data(), count);
                     left -= count;
                 }
             } else {
@@ -2025,7 +1800,7 @@ read_png(const fs::path& path, const ReadOptions& options)
                 size_t left = length;
                 size_t offset = start;
                 while (left != 0) {
-                    const size_t count = std::min<size_t>(left, 1024U * 1024U);
+                    const size_t count = std::min<size_t>(left, 1024ULL * 1024U);
                     reader.read_exact(compressed.data() + offset, count,
                                       "IDAT data");
                     crc = crc32_bytes(crc, compressed.data() + offset, count);
@@ -2034,10 +1809,11 @@ read_png(const fs::path& path, const ReadOptions& options)
                 }
             }
         } else {
+            const bool isFdat = type_is(chunk.type, "fdAT");
             // fdAT carries compressed frame pixels, not ancillary metadata.
             // The assembled frame is bounded by MAX_COMPRESSED_BYTES below,
             // so the per-chunk and aggregate ancillary limits do not apply.
-            if (type_is(chunk.type, "fdAT")) {
+            if (isFdat) {
                 if (static_cast<uint64_t>(length) > MAX_COMPRESSED_BYTES) {
                     throw std::runtime_error(
                         "APNG frame data is too large");
@@ -2060,11 +1836,66 @@ read_png(const fs::path& path, const ReadOptions& options)
                 }
                 ancillaryBytes += length;
             }
-            chunk.data.resize(length);
-            if (length != 0) {
-                reader.read_exact(chunk.data.data(), length, "chunk data");
+            if (isFdat) {
+                if (streamDecoder && framePool
+                    && currentFrame != NO_FRAME
+                    && currentFrame < frameData.size()) {
+                    const size_t payload = length >= 4U
+                        ? static_cast<size_t>(length) - 4U : 0U;
+                    framePool->wait_for_read_budget(
+                        frameData[currentFrame].size(), payload);
+                }
+                if (length >= 4U) {
+                    uint8_t sequenceBytes[4];
+                    reader.read_exact(sequenceBytes, sizeof(sequenceBytes),
+                                      "chunk data");
+                    crc = crc32_bytes(crc, sequenceBytes,
+                                      sizeof(sequenceBytes));
+                    fdatSequence = load_be32(sequenceBytes);
+                    fdatHasSequence = true;
+                    const size_t payload =
+                        static_cast<size_t>(length) - 4U;
+                    const bool appendable = animated && sawIdat
+                        && currentFrame != NO_FRAME
+                        && currentFrame < frameData.size()
+                        && frameData[currentFrame].size()
+                            <= MAX_COMPRESSED_BYTES - payload;
+                    if (appendable) {
+                        std::vector<uint8_t>& target =
+                            frameData[currentFrame];
+                        const size_t start = target.size();
+                        target.resize(start + payload);
+                        if (payload != 0) {
+                            reader.read_exact(target.data() + start, payload,
+                                              "chunk data");
+                            crc = crc32_bytes(crc, target.data() + start,
+                                              payload);
+                        }
+                        fdatStored = true;
+                    } else {
+                        read_discard(payload, crc);
+                    }
+                } else {
+                    read_discard(length, crc);
+                }
+            } else {
+                const bool keepPayload = chunk_needs_payload(chunk.type)
+                    || (!is_critical(chunk.type)
+                        && should_keep_chunk(options, chunk.type));
+                if (keepPayload) {
+                    chunk.data.resize(length);
+                    if (length != 0) {
+                        reader.read_exact(chunk.data.data(), length,
+                                          "chunk data");
+                    }
+                    crc = crc32_bytes(crc, chunk.data.data(),
+                                      chunk.data.size());
+                } else {
+                    // Dropped ancillary payloads and rejected critical/IEND
+                    // payloads still need their CRC checked, but no heap copy.
+                    read_discard(length, crc);
+                }
             }
-            crc = crc32_bytes(crc, chunk.data.data(), chunk.data.size());
         }
 
         uint8_t crcBytes[4];
@@ -2121,8 +1952,8 @@ read_png(const fs::path& path, const ReadOptions& options)
             if (image.interlace == 1) {
                 // Adam7 transmits seven reduced images.  Their total size is
                 // close to, but normally slightly larger than, one raster.
-                passes = adam7_layout(image.width, image.height, image.bitDepth,
-                                      image.channels);
+                const std::array<PassLayout, 7> passes = adam7_layout(
+                    image.width, image.height, image.bitDepth, image.channels);
                 filteredSize = 0;
                 for (const PassLayout& pass : passes) {
                     if (pass.width == 0 || pass.height == 0) {
@@ -2137,14 +1968,28 @@ read_png(const fs::path& path, const ReadOptions& options)
             }
             image.rowBytes = static_cast<size_t>(rowBytes);
             haveHeader = true;
-            if (!bufferedPibp) {
-                image.raw.resize(static_cast<size_t>(rowBytes)
-                                 * image.height);
-                animationRawBytes = image.raw.size();
-                streamDecoder.reset(new RowInflate);
-                streamDecoder->init(image.width, image.height, image.bitDepth,
-                                    image.channels, image.interlace,
-                                    image.raw.data());
+            bufferedPibp = reader.has_pibp(image.height, image.interlace,
+                                           &scannedIdatBytes);
+            if (bufferedPibp) {
+                // piBP is decoded after the whole IDAT stream is read.
+                compressed.reserve(static_cast<size_t>(
+                    std::min<uint64_t>(scannedIdatBytes,
+                                       MAX_COMPRESSED_BYTES)));
+            } else {
+                const uint64_t rawBytes = static_cast<uint64_t>(image.rowBytes)
+                    * image.height;
+                // Buffered libdeflate decode gives the whole compressed stream
+                // and filtered raster separate full-image passes.  Keep it for
+                // genuinely compressed small images; stored or weakly
+                // compressed inputs are faster through the streaming decoder.
+                if (image.interlace == 0
+                    && reader.total_size() * 16U <= rawBytes * 15U
+                    && rawBytes + filteredSize + reader.total_size()
+                        <= MAX_BUFFERED_DECODE_BYTES) {
+                    bufferedDecodeCandidate = true;
+                } else {
+                    start_stream_decoder();
+                }
             }
         } else if (type_is(chunk.type, "PLTE")) {
             if (!haveHeader || sawIdat || havePalette || haveTrns) {
@@ -2156,7 +2001,7 @@ read_png(const fs::path& path, const ReadOptions& options)
                 throw std::runtime_error("PNG PLTE is not allowed for grayscale");
             }
             if (chunk.data.empty() || chunk.data.size() % 3 != 0
-                || chunk.data.size() > 256U * 3U) {
+                || chunk.data.size() > 256ULL * 3U) {
                 throw std::runtime_error("invalid PNG palette");
             }
             paletteEntries = static_cast<uint32_t>(chunk.data.size() / 3);
@@ -2231,6 +2076,9 @@ read_png(const fs::path& path, const ReadOptions& options)
                 throw std::runtime_error("invalid APNG sequence number");
             }
             ++frameControlCount;
+            if (frameControlCount > image.animationFrames) {
+                throw std::runtime_error("invalid APNG frame count");
+            }
             AnimationFrame frame;
             frame.width = load_be32(chunk.data.data() + 4);
             frame.height = load_be32(chunk.data.data() + 8);
@@ -2270,7 +2118,7 @@ read_png(const fs::path& path, const ReadOptions& options)
                     throw std::runtime_error("APNG frame has no data");
                 }
                 if (streamDecoder && currentFrame != NO_FRAME) {
-                    decode_pending_frame(currentFrame);
+                    submit_pending_frame(currentFrame);
                 }
                 image.frames.push_back(std::move(frame));
                 frameData.emplace_back();
@@ -2281,26 +2129,20 @@ read_png(const fs::path& path, const ReadOptions& options)
             if (!animated) {
                 throw std::runtime_error("APNG fdAT without acTL");
             }
-            if (!sawIdat || chunk.data.size() < 4
-                || currentFrame == NO_FRAME) {
+            if (!sawIdat || length < 4U || !fdatHasSequence
+                || currentFrame == NO_FRAME
+                || currentFrame >= frameData.size()) {
                 throw std::runtime_error("invalid APNG fdAT");
             }
-            if (load_be32(chunk.data.data()) != nextSequence++) {
+            if (fdatSequence != nextSequence++) {
                 throw std::runtime_error("invalid APNG sequence number");
             }
             afterIdat = true;
-            std::vector<uint8_t>& target = frameData[currentFrame];
-            const uint64_t payload =
-                static_cast<uint64_t>(chunk.data.size()) - 4U;
-            if (target.size() + payload > MAX_COMPRESSED_BYTES) {
+            if (!fdatStored) {
                 throw std::runtime_error("APNG frame data is too large");
             }
-            if (animationCompressedBytes + payload
-                > MAX_APNG_COMPRESSED_BYTES) {
-                throw std::runtime_error("APNG compressed data is too large");
-            }
-            target.insert(target.end(), chunk.data.begin() + 4,
-                          chunk.data.end());
+            const uint64_t payload =
+                static_cast<uint64_t>(length) - 4U;
             animationCompressedBytes += payload;
             currentFrameHasData = true;
         } else if (type_is(chunk.type, "IEND")) {
@@ -2314,7 +2156,7 @@ read_png(const fs::path& path, const ReadOptions& options)
                 throw std::runtime_error("APNG frame has no data");
             }
             if (streamDecoder && currentFrame != NO_FRAME) {
-                decode_pending_frame(currentFrame);
+                submit_pending_frame(currentFrame);
             }
             sawEnd = true;
             break;
@@ -2364,11 +2206,21 @@ read_png(const fs::path& path, const ReadOptions& options)
         // The IDAT stream was inflated and unfiltered while it was read, and
         // any APNG frames were decoded as soon as their fdAT data ended.
         streamDecoder->finish();
+        if (framePool) {
+            framePool->finish();
+            framePool.reset();
+            for (size_t i = 0; i < image.frames.size(); ++i) {
+                if (!image.frames[i].defaultImage) {
+                    image.frames[i].raw = std::move(decodedFrames[i]);
+                }
+            }
+        }
         image.deinterlaced = image.interlace == 1;
         image.interlace = 0;
         streamDecoder.reset();
         frameData.clear();
         frameData.shrink_to_fit();
+        validate_palette_indices(image, paletteEntries);
         return image;
     }
 
@@ -2383,7 +2235,7 @@ read_png(const fs::path& path, const ReadOptions& options)
         std::vector<uint8_t> decoded;
         size_t decodedChunks = 0;
         if (!decode_chunked(image, compressed, idatSizes, pibpData,
-                            filteredBytes, thread_count(options.threads),
+                            filteredBytes, decodeThreads,
                             decoded, decodedChunks)) {
             throw std::runtime_error("invalid or corrupt piBP metadata");
         }
@@ -2399,10 +2251,11 @@ read_png(const fs::path& path, const ReadOptions& options)
         pibpData.shrink_to_fit();
         if (image.animated) {
             decode_animation_frames(image, frameData, frameInterlace,
-                                    animationRawBytes);
+                                    animationRawBytes, decodeThreads);
             frameData.clear();
             frameData.shrink_to_fit();
         }
+        validate_palette_indices(image, paletteEntries);
         if (options.verbose) {
             std::fprintf(stderr, "decode: %zu chunk%s from piBP metadata\n",
                          decodedChunks, decodedChunks == 1 ? "" : "s");
@@ -2410,74 +2263,48 @@ read_png(const fs::path& path, const ReadOptions& options)
         return image;
     }
 
-    std::unique_ptr<uint8_t[]> filtered(new uint8_t[filteredBytes + 1]);
-    z_stream zs{};
-    if (inflateInit(&zs) != Z_OK) {
-        throw std::runtime_error("cannot initialize zlib");
+    // The event loop selects one of the three decode paths above: streaming
+    // decode, piBP chunked decode, or buffered libdeflate decode.  Only the
+    // buffered path reaches here.
+    const uint8_t bytesPerPixel = static_cast<uint8_t>(
+        std::max<size_t>(1, (static_cast<size_t>(image.channels) * image.bitDepth + 7U) / 8U));
+    // The header check bounded raw + filtered + input file size, so the
+    // complete stream can be inflated with libdeflate within the small-
+    // image memory budget.  Decode directly into the filtered buffer and
+    // unfilter in place, then shrink it to the raw raster.
+    std::vector<uint8_t> buffer(filteredBytes);
+    RawDecompressor decompressor;
+    size_t actualIn = 0;
+    size_t actualOut = 0;
+    const RawDecompressor::ZlibStatus status = decompressor.decompress_zlib(
+        compressed.data(), compressed.size(), buffer.data(),
+        filteredBytes, actualIn, actualOut);
+    if (status == RawDecompressor::ZlibStatus::InsufficientSpace) {
+        throw std::runtime_error(
+            "PNG image data is larger than IHDR declares");
     }
-    zs.next_in = compressed.data();
-    zs.avail_in = static_cast<uInt>(compressed.size());
-    zs.next_out = filtered.get();
-    zs.avail_out = static_cast<uInt>(filteredBytes + 1);
-    const int result = inflate(&zs, Z_FINISH);
-    const size_t produced = zs.total_out;
-    const bool consumedAll = zs.avail_in == 0;
-    inflateEnd(&zs);
-    if (result != Z_STREAM_END) {
-        if (result == Z_BUF_ERROR && produced >= filteredBytes) {
-            throw std::runtime_error("PNG image data is larger than IHDR declares");
-        }
+    if (status != RawDecompressor::ZlibStatus::Ok) {
         throw std::runtime_error("corrupt PNG image data");
     }
-    if (produced != filteredBytes) {
+    if (actualOut != filteredBytes) {
         throw std::runtime_error("PNG image data size does not match IHDR");
     }
-    if (!consumedAll) {
+    if (actualIn != compressed.size()) {
         throw std::runtime_error("trailing data after PNG image data");
     }
-
-    // The compressed stream is no longer needed after inflating the default
-    // image.  Free it before unfiltering/deinterlacing and before any APNG
-    // frame decode.
     compressed.clear();
     compressed.shrink_to_fit();
     idatSizes.clear();
     idatSizes.shrink_to_fit();
     pibpData.clear();
     pibpData.shrink_to_fit();
-
-    const uint8_t bytesPerPixel = static_cast<uint8_t>(
-        std::max<size_t>(1, (static_cast<size_t>(image.channels) * image.bitDepth + 7U) / 8U));
-    const size_t pixelBytes = static_cast<size_t>(image.channels) * image.bitDepth / 8U;
-
-    if (image.interlace == 1) {
-        image.raw.assign(image.rowBytes * static_cast<size_t>(image.height), 0);
-        size_t offset = 0;
-        for (const PassLayout& pass : passes) {
-            if (pass.width == 0 || pass.height == 0) {
-                continue;
-            }
-            std::vector<uint8_t> passRaw(pass.rowBytes * pass.height);
-            unfilter(filtered.get() + offset, pass.rowBytes, pass.height,
-                     bytesPerPixel, passRaw.data());
-            scatter_pass(passRaw, pass, image.bitDepth, pixelBytes,
-                         image.rowBytes, image.raw);
-            offset += (pass.rowBytes + 1U) * pass.height;
-        }
-        image.deinterlaced = true;
-        image.interlace = 0;
-    } else {
-        image.raw.resize(image.rowBytes * static_cast<size_t>(image.height));
-        unfilter(filtered.get(), image.rowBytes, image.height,
-                 bytesPerPixel, image.raw.data());
-    }
-    if (image.animated) {
-        animationRawBytes = image.raw.size();
-        decode_animation_frames(image, frameData, frameInterlace,
-                                animationRawBytes);
-        frameData.clear();
-        frameData.shrink_to_fit();
-    }
+    // The filtered scanlines and decoded raster share one buffer; each row
+    // moves down by its filter byte as it is unfiltered.
+    unfilter_rows(buffer.data(), image.rowBytes, image.height,
+                  buffer.data(), bytesPerPixel);
+    buffer.resize(image.rowBytes * static_cast<size_t>(image.height));
+    image.raw = std::move(buffer);
+    validate_palette_indices(image, paletteEntries);
     return image;
 }
 

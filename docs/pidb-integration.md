@@ -53,7 +53,9 @@ best time is shown. Peak RSS was collected with `wait4()` and is dominated by
 the raw raster and compressed input.
 
 Environment: Linux x86-64, 12 logical CPUs, GCC 16.2.1, release builds, same
-bundled zlib-ng/libdeflate sources as the project.
+bundled zlib-ng/libdeflate sources as the project.  The baseline decoder was
+removed after the integration, so this comparison is retained as a historical
+measurement.
 
 | Threads | Baseline ms | Current ms | Change | Baseline RSS | Current RSS |
 | ---: | ---: | ---: | ---: | ---: | ---: |
