@@ -192,7 +192,7 @@ help:
 	@printf '  %-20s %s [%s]\n' 'LTO' 'Link-time optimization (1/0)' '$(LTO)'
 	@printf '  %-20s %s [%s]\n' 'MIMALLOC' 'Use mimalloc as the allocator (1/0)' '$(MIMALLOC)'
 	@printf '  %-20s %s [%s]\n' 'MUSL_MIMALLOC' 'mimalloc for the musl build (1/0)' '$(MUSL_MIMALLOC)'
-	@printf '  %-20s %s [%s]\n' 'FORCE_SCALAR' 'Disable SIMD row unfiltering (1/0)' '$(FORCE_SCALAR)'
+	@printf '  %-20s %s [%s]\n' 'FORCE_SCALAR' 'Disable SIMD row filtering/unfiltering (1/0)' '$(FORCE_SCALAR)'
 	@printf '  %-20s %s [%s]\n' 'CMAKE_FLAGS_EXTRA' 'Extra CMake arguments' '$(CMAKE_FLAGS_EXTRA)'
 	@echo ''
 	@echo 'Examples:'

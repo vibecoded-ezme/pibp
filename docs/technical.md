@@ -25,13 +25,21 @@ A small non-piBP, non-interlaced, non-animated PNG whose input file, filtered
 scanlines, and raw raster fit within an 88 MiB combined budget, and whose input
 file is at most 15/16 of the raw raster, buffers its complete IDAT stream,
 inflates it with libdeflate into the filtered buffer, and unfilters the raster
-in place over that storage.  This keeps peak RSS below the small-image target
-of about 100 MiB while using libdeflate's complete-stream decoder; the zlib
-header, Adler-32, exact output size, and consumed input length are all checked.
-Stored or weakly compressed inputs, larger images, and interlaced input fall
-back to streaming zlib-ng decode: non-piBP IDAT data is inflated and unfiltered
-incrementally as chunks arrive, holding a row block (at most 256 KiB plus one
-row) plus the current Adam7 pass buffer for interlaced input.  Compressed `fdAT`
+in place over that storage with a horizontal strip wavefront when more than one
+worker is available (up to eight strips; source rows are staged in a bounded
+2 MiB scratch buffer per block so the in-place shift cannot race).  This keeps
+peak RSS near the small-image target of about 100 MiB while using libdeflate's
+complete-stream decoder; the zlib header, Adler-32, exact output size, and
+consumed input length are all checked.  Stored or weakly compressed inputs,
+larger images, and interlaced input fall back to streaming zlib-ng decode:
+non-piBP IDAT data is inflated and unfiltered incrementally as chunks arrive,
+holding a row block (at most 256 KiB plus one row) plus the current Adam7 pass
+buffer for interlaced input.  For large non-interlaced streams (at least 8 MiB
+filtered, more than one worker, and rows up to 4 MiB) two 1 MiB row blocks are
+double-buffered: the reader inflates the next block while a background thread
+unfilters the previous block into the raster with the persistent strip
+wavefront workers, staying within the requested total thread count.  Compressed
+`fdAT`
 data is accumulated per frame and queued to the frame-decode pool when the next
 `fcTL` or `IEND` closes the frame.  A trailing piBP chunk is detected from the
 tail of the file; the full chunk-header scan is only used when a candidate is
@@ -224,8 +232,11 @@ allocating a payload buffer.
   encoder, `--interlace` single-stream encoding, and PNG decode when the
   buffered small-image path is not selected use zlib-ng's streaming API.
 - Row unfiltering is split into `src/unfilter.cpp` (dispatch),
+  `src/unfilter_parallel.cpp` (strip wavefront and persistent strip workers),
   `src/unfilter_scalar.cpp` (portable fallback), `src/unfilter_x86.cpp`, and
-  `src/unfilter_neon.cpp`.  On x86-64 it selects v1 SSE2, v2
+  `src/unfilter_neon.cpp`.  The strip kernels take packed left and upper-left
+  seed pixels so the wavefront shares the whole-row SIMD kernels.  On x86-64 it
+  selects v1 SSE2, v2
   SSSE3/SSE4.1 unrolled pixel kernels, v3 AVX2 (32-byte Up), and v4
   AVX-512F/BW/VL (64-byte Up) at runtime; v3 and v4 reuse the sequential v2
   Sub/Average/Paeth kernels.  Little-endian AArch64 uses NEON kernels for
@@ -233,6 +244,20 @@ allocating a payload buffer.
   architectures, with compile-time specializations for 1-, 2-, 3-, and 4-byte
   pixels.  All paths produce identical output.  The `PIBP_FORCE_SCALAR`
   build option (`make FORCE_SCALAR=1`) disables the hardware paths.
+- Forward filtering lives in `src/filter.cpp` (filter application and
+  selection heuristics, sampling, row-group/APNG/Adam7 filtering, and backend
+  dispatch), `src/filter_scalar.cpp` (portable Paeth and MinSum kernels),
+  `src/filter_x86.cpp`, and `src/filter_neon.cpp`.  On x86-64,
+  CPUID/`XGETBV` selects v1 SSE2 and v2
+  SSSE3/SSE4.1 16-byte kernels, a v3 AVX2 32-byte kernel, and a v4
+  AVX-512F/BW/VL 64-byte kernel at runtime; all four levels implement both
+  Paeth forward filtering and the MinSum (MSAD) row-cost loop.  MinSum falls
+  back to the scalar implementation when `maxFilter` is not 1 and no previous
+  row is available.  Little-endian AArch64 uses 16-byte NEON kernels for both
+  Paeth and MinSum.  Paeth compares clamped 8-bit distances so a whole row is
+  processed in parallel with the scalar tie order.  Other architectures and
+  big-endian AArch64 use the scalar implementation.  All paths produce
+  identical output, and `PIBP_FORCE_SCALAR` disables the hardware kernels.
 - libdeflate's compressor/decompressor and checksum CPU dispatch and zlib-ng's
   function table are warmed on the main thread before worker threads start;
   their dispatch globals are not safe for concurrent first use.

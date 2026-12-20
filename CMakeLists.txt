@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.17)
-project(pibp VERSION 0.7.0 LANGUAGES C CXX)
+project(pibp VERSION 0.7.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -14,7 +14,7 @@ option(PIBP_NATIVE "Compile with -march=native" OFF)
 option(PIBP_LTO "Enable interprocedural optimization" OFF)
 option(PIBP_SANITIZE "Enable AddressSanitizer/UBSan" OFF)
 option(PIBP_MIMALLOC "Use mimalloc as the process allocator" OFF)
-option(PIBP_FORCE_SCALAR "Disable SIMD row unfiltering" OFF)
+option(PIBP_FORCE_SCALAR "Disable SIMD row filtering and unfiltering" OFF)
 
 if(MSVC AND PIBP_STATIC)
   # Static CRT for pibp and all fetched static libraries.
@@ -107,10 +107,15 @@ add_executable(pibp
   src/main.cpp
   src/common.cpp
   src/codec.cpp
+  src/filter.cpp
+  src/filter_neon.cpp
+  src/filter_scalar.cpp
+  src/filter_x86.cpp
   src/pidb_impl.cpp
   src/png_read.cpp
   src/png_write.cpp
   src/unfilter.cpp
+  src/unfilter_parallel.cpp
   src/unfilter_scalar.cpp
   src/unfilter_x86.cpp
   src/unfilter_neon.cpp)

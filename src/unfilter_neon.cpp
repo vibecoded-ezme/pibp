@@ -31,6 +31,16 @@ unfilter_load3_neon(const void* p)
     return vreinterpret_u8_u32(vdup_n_u32(value));
 }
 
+// Packed bpp bytes immediately left of a strip; null is the row start.
+uint8x8_t
+unfilter_seed_neon(const uint8_t* p, uint8_t bpp)
+{
+    if (p == nullptr) {
+        return vdup_n_u8(0);
+    }
+    return bpp == 3 ? unfilter_load3_neon(p) : unfilter_load4_neon(p);
+}
+
 void
 unfilter_store3_neon(void* p, uint8x8_t value)
 {
@@ -48,9 +58,11 @@ unfilter_store4_neon(void* p, uint8x8_t value)
 }
 
 void
-unfilter_sub3_neon(uint8_t* dst, const uint8_t* src, size_t size)
+unfilter_sub3_neon(uint8_t* dst,
+                   const uint8_t* src,
+                   size_t size,
+                   uint8x8_t previous)
 {
-    uint8x8_t previous = vdup_n_u8(0);
     while (size >= 4) {
         previous = vadd_u8(unfilter_load4_neon(src), previous);
         unfilter_store3_neon(dst, previous);
@@ -65,9 +77,11 @@ unfilter_sub3_neon(uint8_t* dst, const uint8_t* src, size_t size)
 }
 
 void
-unfilter_sub4_neon(uint8_t* dst, const uint8_t* src, size_t size)
+unfilter_sub4_neon(uint8_t* dst,
+                   const uint8_t* src,
+                   size_t size,
+                   uint8x8_t previous)
 {
-    uint8x8_t previous = vdup_n_u8(0);
     while (size >= 4) {
         previous = vadd_u8(unfilter_load4_neon(src), previous);
         unfilter_store4_neon(dst, previous);
@@ -89,9 +103,9 @@ void
 unfilter_avg3_neon(uint8_t* dst,
                    const uint8_t* src,
                    const uint8_t* prev,
-                   size_t size)
+                   size_t size,
+                   uint8x8_t previous)
 {
-    uint8x8_t previous = vdup_n_u8(0);
     while (size >= 4) {
         const uint8x8_t up = unfilter_load4_neon(prev);
         const uint8x8_t row = unfilter_load4_neon(src);
@@ -114,9 +128,9 @@ void
 unfilter_avg4_neon(uint8_t* dst,
                    const uint8_t* src,
                    const uint8_t* prev,
-                   size_t size)
+                   size_t size,
+                   uint8x8_t previous)
 {
-    uint8x8_t previous = vdup_n_u8(0);
     while (size >= 4) {
         const uint8x8_t up = unfilter_load4_neon(prev);
         const uint8x8_t row = unfilter_load4_neon(src);
@@ -133,13 +147,14 @@ void
 unfilter_paeth3_neon(uint8_t* dst,
                      const uint8_t* src,
                      const uint8_t* prev,
-                     size_t size)
+                     size_t size,
+                     uint8x8_t upSeed,
+                     uint8x8_t rowSeed)
 {
-    const int16x8_t zero = vdupq_n_s16(0);
-    int16x8_t upLeft = zero;
-    int16x8_t up = zero;
-    int16x8_t left = zero;
-    int16x8_t row = zero;
+    int16x8_t up = vreinterpretq_s16_u16(vmovl_u8(upSeed));
+    int16x8_t row = vreinterpretq_s16_u16(vmovl_u8(rowSeed));
+    int16x8_t upLeft = up;
+    int16x8_t left = row;
     auto step = [&](const uint8x8_t nextUp, const uint8x8_t nextRow) {
         upLeft = up;
         up = vreinterpretq_s16_u16(vmovl_u8(nextUp));
@@ -179,13 +194,14 @@ void
 unfilter_paeth4_neon(uint8_t* dst,
                      const uint8_t* src,
                      const uint8_t* prev,
-                     size_t size)
+                     size_t size,
+                     uint8x8_t upSeed,
+                     uint8x8_t rowSeed)
 {
-    const int16x8_t zero = vdupq_n_s16(0);
-    int16x8_t upLeft = zero;
-    int16x8_t up = zero;
-    int16x8_t left = zero;
-    int16x8_t row = zero;
+    int16x8_t up = vreinterpretq_s16_u16(vmovl_u8(upSeed));
+    int16x8_t row = vreinterpretq_s16_u16(vmovl_u8(rowSeed));
+    int16x8_t upLeft = up;
+    int16x8_t left = row;
     while (size >= 4) {
         upLeft = up;
         up = vreinterpretq_s16_u16(vmovl_u8(unfilter_load4_neon(prev)));
@@ -230,7 +246,106 @@ unfilter_up_neon(uint8_t* dst,
         dst[x] = static_cast<uint8_t>(src[x] + prev[x]);
     }
 }
+
+void
+unfilter_row_level_neon(uint8_t filter,
+                        const uint8_t* src,
+                        const uint8_t* prev,
+                        uint8_t* dst,
+                        size_t size,
+                        uint8_t bpp,
+                        const uint8_t* left,
+                        const uint8_t* upLeft)
+{
+    if (filter == 0) {
+        std::memmove(dst, src, size);
+        return;
+    }
+    if (filter == 2) {
+        if (prev == nullptr) {
+            std::memmove(dst, src, size);
+        } else {
+            unfilter_up_neon(dst, src, prev, size);
+        }
+        return;
+    }
+    const bool pixelSimd = (bpp == 3 && size % 3U == 0)
+        || (bpp == 4 && size % 4U == 0);
+    if (!pixelSimd) {
+        unfilter_row_strip_scalar(filter, src, prev, dst, size, bpp, left,
+                                  upLeft);
+        return;
+    }
+    if (filter == 1) {
+        const uint8x8_t seed = unfilter_seed_neon(left, bpp);
+        if (bpp == 3) {
+            unfilter_sub3_neon(dst, src, size, seed);
+        } else {
+            unfilter_sub4_neon(dst, src, size, seed);
+        }
+    } else if (filter == 3 && prev != nullptr) {
+        const uint8x8_t seed = unfilter_seed_neon(left, bpp);
+        if (bpp == 3) {
+            unfilter_avg3_neon(dst, src, prev, size, seed);
+        } else {
+            unfilter_avg4_neon(dst, src, prev, size, seed);
+        }
+    } else if (filter == 4) {
+        if (prev == nullptr) {
+            const uint8x8_t seed = unfilter_seed_neon(left, bpp);
+            if (bpp == 3) {
+                unfilter_sub3_neon(dst, src, size, seed);
+            } else {
+                unfilter_sub4_neon(dst, src, size, seed);
+            }
+        } else {
+            const uint8x8_t rowSeed = unfilter_seed_neon(left, bpp);
+            const uint8x8_t upSeed = unfilter_seed_neon(upLeft, bpp);
+            if (bpp == 3) {
+                unfilter_paeth3_neon(dst, src, prev, size, upSeed, rowSeed);
+            } else {
+                unfilter_paeth4_neon(dst, src, prev, size, upSeed, rowSeed);
+            }
+        }
+    } else {
+        unfilter_row_strip_scalar(filter, src, prev, dst, size, bpp, left,
+                                  upLeft);
+    }
+}
+
+void
+unfilter_rows_level_neon(const uint8_t* filtered,
+                         size_t rowBytes,
+                         uint32_t rows,
+                         uint8_t* raw,
+                         uint8_t bpp,
+                         const uint8_t* prevRow)
+{
+    const size_t stride = rowBytes + 1;
+    for (uint32_t y = 0; y < rows; ++y) {
+        const uint8_t* src = filtered + static_cast<size_t>(y) * stride;
+        const uint8_t filter = src[0];
+        src += 1;
+        uint8_t* dst = raw + static_cast<size_t>(y) * rowBytes;
+        const uint8_t* prev = y == 0 ? prevRow : dst - rowBytes;
+        unfilter_row_level_neon(filter, src, prev, dst, rowBytes, bpp,
+                                nullptr, nullptr);
+    }
+}
 }  // namespace
+
+void
+unfilter_row_strip_neon(uint8_t filter,
+                        const uint8_t* src,
+                        const uint8_t* prev,
+                        uint8_t* dst,
+                        size_t size,
+                        uint8_t bpp,
+                        const uint8_t* left,
+                        const uint8_t* upLeft)
+{
+    unfilter_row_level_neon(filter, src, prev, dst, size, bpp, left, upLeft);
+}
 
 void
 unfilter_rows_neon(const uint8_t* filtered,
@@ -240,62 +355,7 @@ unfilter_rows_neon(const uint8_t* filtered,
                    uint8_t bpp,
                    const uint8_t* prevRow)
 {
-    const size_t stride = rowBytes + 1;
-    // The pixel kernels use fixed-width 3- and 4-byte loads/stores.  Valid
-    // PNG rows are always whole pixels, but guard the dispatch so malformed
-    // or internal callers with a partial trailing pixel use the scalar path.
-    const bool pixelSimd = (bpp == 3 && rowBytes % 3U == 0)
-        || (bpp == 4 && rowBytes % 4U == 0);
-    for (uint32_t y = 0; y < rows; ++y) {
-        const uint8_t* src = filtered + static_cast<size_t>(y) * stride;
-        const uint8_t filter = src[0];
-        src += 1;
-        uint8_t* dst = raw + static_cast<size_t>(y) * rowBytes;
-        const uint8_t* prev = y == 0 ? prevRow : dst - rowBytes;
-        if (filter == 0) {
-            std::memmove(dst, src, rowBytes);
-            continue;
-        }
-        if (filter == 2) {
-            if (prev == nullptr) {
-                std::memmove(dst, src, rowBytes);
-            } else {
-                unfilter_up_neon(dst, src, prev, rowBytes);
-            }
-            continue;
-        }
-        if (!pixelSimd) {
-            unfilter_row_scalar(filter, src, prev, rowBytes, dst, bpp);
-            continue;
-        }
-        if (filter == 1) {
-            if (bpp == 3) {
-                unfilter_sub3_neon(dst, src, rowBytes);
-            } else {
-                unfilter_sub4_neon(dst, src, rowBytes);
-            }
-        } else if (filter == 3 && prev != nullptr) {
-            if (bpp == 3) {
-                unfilter_avg3_neon(dst, src, prev, rowBytes);
-            } else {
-                unfilter_avg4_neon(dst, src, prev, rowBytes);
-            }
-        } else if (filter == 4) {
-            if (prev == nullptr) {
-                if (bpp == 3) {
-                    unfilter_sub3_neon(dst, src, rowBytes);
-                } else {
-                    unfilter_sub4_neon(dst, src, rowBytes);
-                }
-            } else if (bpp == 3) {
-                unfilter_paeth3_neon(dst, src, prev, rowBytes);
-            } else {
-                unfilter_paeth4_neon(dst, src, prev, rowBytes);
-            }
-        } else {
-            unfilter_row_scalar(filter, src, prev, rowBytes, dst, bpp);
-        }
-    }
+    unfilter_rows_level_neon(filtered, rowBytes, rows, raw, bpp, prevRow);
 }
 }  // namespace pibp
 

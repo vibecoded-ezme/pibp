@@ -140,6 +140,17 @@ load3(const void* p)
     return _mm_cvtsi32_si128(static_cast<int>(value));
 }
 
+// Load the packed bpp bytes immediately to the left of a strip.  A null
+// pointer is the start of a row, where the left pixel is zero.
+__m128i
+pixel_seed(const uint8_t* p, uint8_t bpp)
+{
+    if (p == nullptr) {
+        return _mm_setzero_si128();
+    }
+    return bpp == 3 ? load3(p) : load4(p);
+}
+
 void
 store3(void* p, __m128i value)
 {
@@ -161,9 +172,8 @@ store4(void* p, __m128i value)
 // x86-64-v1 (SSE2) row kernels.
 
 void
-sub3_v1(uint8_t* dst, const uint8_t* src, size_t size)
+sub3_v1(uint8_t* dst, const uint8_t* src, size_t size, __m128i previous)
 {
-    __m128i previous = _mm_setzero_si128();
     while (size >= 4) {
         previous = _mm_add_epi8(load4(src), previous);
         store3(dst, previous);
@@ -178,9 +188,8 @@ sub3_v1(uint8_t* dst, const uint8_t* src, size_t size)
 }
 
 void
-sub4_v1(uint8_t* dst, const uint8_t* src, size_t size)
+sub4_v1(uint8_t* dst, const uint8_t* src, size_t size, __m128i previous)
 {
-    __m128i previous = _mm_setzero_si128();
     size += 4;
     while (size > 4) {
         previous = _mm_add_epi8(load4(src), previous);
@@ -195,10 +204,10 @@ void
 avg3_v1(uint8_t* dst,
         const uint8_t* src,
         const uint8_t* prev,
-        size_t size)
+        size_t size,
+        __m128i previous)
 {
     const __m128i one = _mm_set1_epi8(1);
-    __m128i previous = _mm_setzero_si128();
     while (size >= 4) {
         const __m128i up = load4(prev);
         const __m128i left = previous;
@@ -228,10 +237,10 @@ void
 avg4_v1(uint8_t* dst,
         const uint8_t* src,
         const uint8_t* prev,
-        size_t size)
+        size_t size,
+        __m128i previous)
 {
     const __m128i one = _mm_set1_epi8(1);
-    __m128i previous = _mm_setzero_si128();
     size += 4;
     while (size > 4) {
         const __m128i up = load4(prev);
@@ -268,13 +277,15 @@ void
 paeth3_v1(uint8_t* dst,
           const uint8_t* src,
           const uint8_t* prev,
-          size_t size)
+          size_t size,
+          __m128i upSeed,
+          __m128i rowSeed)
 {
     const __m128i zero = _mm_setzero_si128();
-    __m128i upLeft = zero;
-    __m128i up = zero;
-    __m128i left = zero;
-    __m128i row = zero;
+    __m128i up = _mm_unpacklo_epi8(upSeed, zero);
+    __m128i row = _mm_unpacklo_epi8(rowSeed, zero);
+    __m128i upLeft = up;
+    __m128i left = row;
     auto step = [&](const __m128i nextUp, const __m128i nextRow) {
         upLeft = up;
         up = _mm_unpacklo_epi8(nextUp, zero);
@@ -311,13 +322,15 @@ void
 paeth4_v1(uint8_t* dst,
           const uint8_t* src,
           const uint8_t* prev,
-          size_t size)
+          size_t size,
+          __m128i upSeed,
+          __m128i rowSeed)
 {
     const __m128i zero = _mm_setzero_si128();
-    __m128i upLeft = zero;
-    __m128i up = zero;
-    __m128i left = zero;
-    __m128i row = zero;
+    __m128i up = _mm_unpacklo_epi8(upSeed, zero);
+    __m128i row = _mm_unpacklo_epi8(rowSeed, zero);
+    __m128i upLeft = up;
+    __m128i left = row;
     size += 4;
     while (size > 4) {
         upLeft = up;
@@ -370,9 +383,8 @@ up_sse2(uint8_t* dst,
 
 PIBP_X86_TARGET("ssse3,sse4.1")
 void
-sub3_v2(uint8_t* dst, const uint8_t* src, size_t size)
+sub3_v2(uint8_t* dst, const uint8_t* src, size_t size, __m128i previous)
 {
-    __m128i previous = _mm_setzero_si128();
     while (size >= 8) {
         previous = _mm_add_epi8(load4(src), previous);
         store3(dst, previous);
@@ -397,9 +409,8 @@ sub3_v2(uint8_t* dst, const uint8_t* src, size_t size)
 
 PIBP_X86_TARGET("ssse3,sse4.1")
 void
-sub4_v2(uint8_t* dst, const uint8_t* src, size_t size)
+sub4_v2(uint8_t* dst, const uint8_t* src, size_t size, __m128i previous)
 {
-    __m128i previous = _mm_setzero_si128();
     while (size >= 8) {
         previous = _mm_add_epi8(load4(src), previous);
         store4(dst, previous);
@@ -423,10 +434,10 @@ void
 avg3_v2(uint8_t* dst,
         const uint8_t* src,
         const uint8_t* prev,
-        size_t size)
+        size_t size,
+        __m128i previous)
 {
     const __m128i one = _mm_set1_epi8(1);
-    __m128i previous = _mm_setzero_si128();
     while (size >= 8) {
         __m128i up = load4(prev);
         __m128i left = previous;
@@ -481,10 +492,10 @@ void
 avg4_v2(uint8_t* dst,
         const uint8_t* src,
         const uint8_t* prev,
-        size_t size)
+        size_t size,
+        __m128i previous)
 {
     const __m128i one = _mm_set1_epi8(1);
-    __m128i previous = _mm_setzero_si128();
     while (size >= 8) {
         __m128i up = load4(prev);
         __m128i left = previous;
@@ -551,13 +562,15 @@ void
 paeth3_v2(uint8_t* dst,
           const uint8_t* src,
           const uint8_t* prev,
-          size_t size)
+          size_t size,
+          __m128i upSeed,
+          __m128i rowSeed)
 {
     const __m128i zero = _mm_setzero_si128();
-    __m128i upLeft = zero;
-    __m128i up = zero;
-    __m128i left = zero;
-    __m128i row = zero;
+    __m128i up = _mm_unpacklo_epi8(upSeed, zero);
+    __m128i row = _mm_unpacklo_epi8(rowSeed, zero);
+    __m128i upLeft = up;
+    __m128i left = row;
     while (size >= 8) {
         PIBP_PAETH_STEP_V2(load4(prev), load4(src));
         store3(dst, _mm_packus_epi16(row, row));
@@ -587,13 +600,15 @@ void
 paeth4_v2(uint8_t* dst,
           const uint8_t* src,
           const uint8_t* prev,
-          size_t size)
+          size_t size,
+          __m128i upSeed,
+          __m128i rowSeed)
 {
     const __m128i zero = _mm_setzero_si128();
-    __m128i upLeft = zero;
-    __m128i up = zero;
-    __m128i left = zero;
-    __m128i row = zero;
+    __m128i up = _mm_unpacklo_epi8(upSeed, zero);
+    __m128i row = _mm_unpacklo_epi8(rowSeed, zero);
+    __m128i upLeft = up;
+    __m128i left = row;
     while (size >= 8) {
         PIBP_PAETH_STEP_V2(load4(prev), load4(src));
         store4(dst, _mm_packus_epi16(row, row));
@@ -659,6 +674,107 @@ up_avx512(uint8_t* dst,
 }
 
 void
+unfilter_row_level(uint8_t filter,
+                   const uint8_t* src,
+                   const uint8_t* prev,
+                   uint8_t* dst,
+                   size_t size,
+                   uint8_t bpp,
+                   const uint8_t* left,
+                   const uint8_t* upLeft,
+                   SimdLevel level)
+{
+    if (filter == 0) {
+        std::memmove(dst, src, size);
+        return;
+    }
+    if (filter == 2) {
+        if (prev == nullptr) {
+            std::memmove(dst, src, size);
+            return;
+        }
+        if (level == SimdLevel::V4) {
+            up_avx512(dst, src, prev, size);
+        } else if (level == SimdLevel::V3) {
+            up_avx2(dst, src, prev, size);
+        } else {
+            up_sse2(dst, src, prev, size);
+        }
+        return;
+    }
+    // The pixel kernels use fixed-width 3- and 4-byte loads/stores.  Valid
+    // PNG rows and strips are whole pixels; otherwise fall back to scalar.
+    const bool pixelSimd = (bpp == 3 && size % 3U == 0)
+        || (bpp == 4 && size % 4U == 0);
+    if (!pixelSimd) {
+        unfilter_row_strip_scalar(filter, src, prev, dst, size, bpp, left,
+                                  upLeft);
+        return;
+    }
+    if (filter == 1) {
+        const __m128i seed = pixel_seed(left, bpp);
+        if (level != SimdLevel::V1) {
+            if (bpp == 3) {
+                sub3_v2(dst, src, size, seed);
+            } else {
+                sub4_v2(dst, src, size, seed);
+            }
+        } else if (bpp == 3) {
+            sub3_v1(dst, src, size, seed);
+        } else {
+            sub4_v1(dst, src, size, seed);
+        }
+    } else if (filter == 3 && prev != nullptr) {
+        const __m128i seed = pixel_seed(left, bpp);
+        if (level != SimdLevel::V1) {
+            if (bpp == 3) {
+                avg3_v2(dst, src, prev, size, seed);
+            } else {
+                avg4_v2(dst, src, prev, size, seed);
+            }
+        } else if (bpp == 3) {
+            avg3_v1(dst, src, prev, size, seed);
+        } else {
+            avg4_v1(dst, src, prev, size, seed);
+        }
+    } else if (filter == 4) {
+        if (prev == nullptr) {
+            const __m128i seed = pixel_seed(left, bpp);
+            if (level != SimdLevel::V1) {
+                if (bpp == 3) {
+                    sub3_v2(dst, src, size, seed);
+                } else {
+                    sub4_v2(dst, src, size, seed);
+                }
+            } else if (bpp == 3) {
+                sub3_v1(dst, src, size, seed);
+            } else {
+                sub4_v1(dst, src, size, seed);
+            }
+        } else {
+            const __m128i rowSeed = pixel_seed(left, bpp);
+            const __m128i upSeed = pixel_seed(upLeft, bpp);
+            if (level != SimdLevel::V1) {
+                if (bpp == 3) {
+                    paeth3_v2(dst, src, prev, size, upSeed, rowSeed);
+                } else {
+                    paeth4_v2(dst, src, prev, size, upSeed, rowSeed);
+                }
+            } else if (bpp == 3) {
+                paeth3_v1(dst, src, prev, size, upSeed, rowSeed);
+            } else {
+                paeth4_v1(dst, src, prev, size, upSeed, rowSeed);
+            }
+        }
+    } else {
+        // Invalid filter, or Average on the first row without a previous
+        // row: use the scalar strip, which handles both cases.
+        unfilter_row_strip_scalar(filter, src, prev, dst, size, bpp, left,
+                                  upLeft);
+    }
+}
+
+void
 unfilter_rows_level(const uint8_t* filtered,
                     size_t rowBytes,
                     uint32_t rows,
@@ -668,95 +784,31 @@ unfilter_rows_level(const uint8_t* filtered,
                     SimdLevel level)
 {
     const size_t stride = rowBytes + 1;
-    // The pixel kernels use fixed-width 3- and 4-byte loads/stores.  Valid
-    // PNG rows are always whole pixels, but guard the dispatch so malformed
-    // or internal callers with a partial trailing pixel use the scalar path.
-    const bool pixelSimd = (bpp == 3 && rowBytes % 3U == 0)
-        || (bpp == 4 && rowBytes % 4U == 0);
     for (uint32_t y = 0; y < rows; ++y) {
         const uint8_t* src = filtered + static_cast<size_t>(y) * stride;
         const uint8_t filter = src[0];
         src += 1;
         uint8_t* dst = raw + static_cast<size_t>(y) * rowBytes;
         const uint8_t* prev = y == 0 ? prevRow : dst - rowBytes;
-        if (filter == 0) {
-            std::memmove(dst, src, rowBytes);
-            continue;
-        }
-        if (filter == 2) {
-            if (prev == nullptr) {
-                std::memmove(dst, src, rowBytes);
-                continue;
-            }
-            if (level == SimdLevel::V4) {
-                up_avx512(dst, src, prev, rowBytes);
-            } else if (level == SimdLevel::V3) {
-                up_avx2(dst, src, prev, rowBytes);
-            } else {
-                up_sse2(dst, src, prev, rowBytes);
-            }
-            continue;
-        }
-        if (!pixelSimd) {
-            unfilter_row_scalar(filter, src, prev, rowBytes, dst, bpp);
-            continue;
-        }
-        if (filter == 1) {
-            if (level != SimdLevel::V1) {
-                if (bpp == 3) {
-                    sub3_v2(dst, src, rowBytes);
-                } else {
-                    sub4_v2(dst, src, rowBytes);
-                }
-            } else if (bpp == 3) {
-                sub3_v1(dst, src, rowBytes);
-            } else {
-                sub4_v1(dst, src, rowBytes);
-            }
-        } else if (filter == 3 && prev != nullptr) {
-            if (level != SimdLevel::V1) {
-                if (bpp == 3) {
-                    avg3_v2(dst, src, prev, rowBytes);
-                } else {
-                    avg4_v2(dst, src, prev, rowBytes);
-                }
-            } else if (bpp == 3) {
-                avg3_v1(dst, src, prev, rowBytes);
-            } else {
-                avg4_v1(dst, src, prev, rowBytes);
-            }
-        } else if (filter == 4) {
-            if (prev == nullptr) {
-                if (level != SimdLevel::V1) {
-                    if (bpp == 3) {
-                        sub3_v2(dst, src, rowBytes);
-                    } else {
-                        sub4_v2(dst, src, rowBytes);
-                    }
-                } else if (bpp == 3) {
-                    sub3_v1(dst, src, rowBytes);
-                } else {
-                    sub4_v1(dst, src, rowBytes);
-                }
-            } else if (level != SimdLevel::V1) {
-                if (bpp == 3) {
-                    paeth3_v2(dst, src, prev, rowBytes);
-                } else {
-                    paeth4_v2(dst, src, prev, rowBytes);
-                }
-            } else if (bpp == 3) {
-                paeth3_v1(dst, src, prev, rowBytes);
-            } else {
-                paeth4_v1(dst, src, prev, rowBytes);
-            }
-        } else {
-            // Invalid filter, or Average on the first row without a previous
-            // row: use the scalar row, which handles both cases.
-            unfilter_row_scalar(filter, src, prev, rowBytes, dst, bpp);
-        }
+        unfilter_row_level(filter, src, prev, dst, rowBytes, bpp, nullptr,
+                           nullptr, level);
     }
 }
 }  // namespace
+
+void
+unfilter_row_strip_x86(uint8_t filter,
+                       const uint8_t* src,
+                       const uint8_t* prev,
+                       uint8_t* dst,
+                       size_t size,
+                       uint8_t bpp,
+                       const uint8_t* left,
+                       const uint8_t* upLeft)
+{
+    unfilter_row_level(filter, src, prev, dst, size, bpp, left, upLeft,
+                       simd_level());
+}
 
 void
 unfilter_rows_x86(const uint8_t* filtered,

@@ -62,14 +62,16 @@ CMake options:
 | `PIBP_LTO` | OFF | Enable interprocedural optimization |
 | `PIBP_SANITIZE` | OFF | AddressSanitizer + UndefinedBehaviorSanitizer |
 | `PIBP_MIMALLOC` | OFF | Link the pinned mimalloc allocator |
-| `PIBP_FORCE_SCALAR` | OFF | Disable SIMD row unfiltering |
+| `PIBP_FORCE_SCALAR` | OFF | Disable SIMD row filtering and unfiltering |
 
 `PIBP_MIMALLOC` cannot be combined with `PIBP_SANITIZE`.  With GCC or Clang the
 build uses `-Wall -Wextra -Wpedantic`, stack protector, format-security checks,
 `_GLIBCXX_ASSERTIONS`, and RELRO/NOW on Unix-like targets.
 `PIBP_FORCE_SCALAR` (or `make FORCE_SCALAR=1`) compiles out the x86-64
-SSE2/SSSE3/SSE4.1/AVX2/AVX-512 and NEON row-unfilter paths and uses the
-portable scalar implementation.
+SSE2/SSSE3/SSE4.1/AVX2/AVX-512 and AArch64 NEON row-unfilter paths, the
+x86-64 and NEON forward Paeth and MinSum row-filter kernels
+(`src/filter_x86.cpp`, `src/filter_neon.cpp`), and uses the portable scalar
+implementations.
 
 Make variables:
 
@@ -95,7 +97,7 @@ Make variables:
 | `LTO` | 0 | Link-time optimization |
 | `MIMALLOC` | 0 | mimalloc allocator |
 | `MUSL_MIMALLOC` | 1 | mimalloc for the musl build |
-| `FORCE_SCALAR` | 0 | Disable SIMD row unfiltering |
+| `FORCE_SCALAR` | 0 | Disable SIMD row filtering and unfiltering |
 | `CMAKE_FLAGS_EXTRA` | empty | Extra CMake arguments |
 
 ## Static glibc build
@@ -172,11 +174,11 @@ zlib-ng provides the streaming API used by the independent-chunk compressor,
 by `--interlace` single-stream encoding, and by PNG decode when the small-image
 buffered path is not selected (larger images, interlaced input, and APNG).  Parallel `piBP` decompression is provided
 by the bundled `include/pidb.h` engine.  On the 569-file sample (4.30 GB raw; all 569
-files encoded; measured with pibp 0.7.0), the parallel default encoded in
-17.3 s wall time and produced 808.399 MB.  Forcing a single stream with
-`--cutoff 131072` took 43.8 s wall time with 31% less CPU and produced
+files encoded; measured with pibp 0.7.1), the parallel default encoded in
+16.3 s wall time and produced 808.399 MB.  Forcing a single stream with
+`--cutoff 131072` took 39.3 s wall time with 29% less CPU and produced
 797.358 MB, 1.37% smaller.  Across 181 valid APNG files (13.19 GB raw with
-frames), encoding took 20.4 s and produced 1151.521 MB at 645.4 MB/s wall.
+frames), encoding took 19.6 s and produced 1151.521 MB at 671.7 MB/s wall.
 Details and per-size results are in
 [developer benchmarks](benchmarks-dev.md#compression-backends).
 

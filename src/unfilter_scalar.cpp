@@ -112,6 +112,83 @@ unfilter_rows_scalar_impl(const uint8_t* filtered,
 }  // namespace
 
 void
+unfilter_row_strip_scalar(uint8_t filter,
+                          const uint8_t* src,
+                          const uint8_t* prev,
+                          uint8_t* dst,
+                          size_t size,
+                          uint8_t bpp,
+                          const uint8_t* left,
+                          const uint8_t* upLeft)
+{
+    switch (filter) {
+        case 0:
+            std::memmove(dst, src, size);
+            break;
+        case 1:
+            for (size_t x = 0; x < size; ++x) {
+                const uint8_t a = x >= bpp
+                    ? dst[x - bpp]
+                    : (left != nullptr ? left[x] : 0);
+                dst[x] = static_cast<uint8_t>(src[x] + a);
+            }
+            break;
+        case 2:
+            if (prev == nullptr) {
+                std::memmove(dst, src, size);
+                break;
+            }
+            for (size_t x = 0; x < size; ++x) {
+                dst[x] = static_cast<uint8_t>(src[x] + prev[x]);
+            }
+            break;
+        case 3:
+            if (prev == nullptr) {
+                for (size_t x = 0; x < size; ++x) {
+                    const uint8_t a = x >= bpp
+                        ? dst[x - bpp]
+                        : (left != nullptr ? left[x] : 0);
+                    dst[x] = static_cast<uint8_t>(src[x] + (a >> 1));
+                }
+                break;
+            }
+            for (size_t x = 0; x < size; ++x) {
+                const uint8_t a = x >= bpp
+                    ? dst[x - bpp]
+                    : (left != nullptr ? left[x] : 0);
+                dst[x] = static_cast<uint8_t>(
+                    src[x]
+                    + static_cast<uint8_t>(
+                        (static_cast<unsigned>(a)
+                         + static_cast<unsigned>(prev[x])) / 2U));
+            }
+            break;
+        case 4:
+            if (prev == nullptr) {
+                for (size_t x = 0; x < size; ++x) {
+                    const uint8_t a = x >= bpp
+                        ? dst[x - bpp]
+                        : (left != nullptr ? left[x] : 0);
+                    dst[x] = static_cast<uint8_t>(src[x] + a);
+                }
+                break;
+            }
+            for (size_t x = 0; x < size; ++x) {
+                const uint8_t a = x >= bpp
+                    ? dst[x - bpp]
+                    : (left != nullptr ? left[x] : 0);
+                const uint8_t c = x >= bpp
+                    ? prev[x - bpp]
+                    : (upLeft != nullptr ? upLeft[x] : 0);
+                dst[x] = static_cast<uint8_t>(src[x] + paeth(a, prev[x], c));
+            }
+            break;
+        default:
+            throw std::runtime_error("invalid PNG row filter");
+    }
+}
+
+void
 unfilter_row_scalar(uint8_t filter,
                     const uint8_t* src,
                     const uint8_t* prev,

@@ -214,15 +214,19 @@ scatter_pass_raw(const uint8_t* passRaw,
 }
 
 // Inflate and unfilter one image or frame incrementally.  Rows are produced
-// into a single filtered-row buffer, unfiltered against the previous output
-// row, and never retained as a whole filtered raster.  For Adam7 data the
-// current pass is collected in one pass buffer and scattered when complete.
+// into filtered-row block buffers, unfiltered against the previous output row,
+// and never retained as a whole filtered raster.  Large non-interlaced streams
+// double-buffer 1 MiB blocks so inflation overlaps a background unfilter using
+// the persistent strip wavefront workers; other streams process each block
+// synchronously.  For Adam7 data the current pass is collected in one pass
+// buffer and scattered when complete.
 class RowInflate
 {
 public:
     RowInflate() = default;
     ~RowInflate()
     {
+        shutdownPipeline();
         if (inited_) {
             inflateEnd(&zs_);
         }
@@ -235,8 +239,10 @@ public:
               uint8_t bitDepth,
               uint8_t channels,
               uint8_t interlace,
-              uint8_t* raw)
+              uint8_t* raw,
+              size_t threads = 1)
     {
+        shutdownPipeline();
         height_ = height;
         bitDepth_ = bitDepth;
         interlace_ = interlace;
@@ -283,10 +289,26 @@ public:
         if (maxRowLimit > std::numeric_limits<uInt>::max()) {
             throw std::runtime_error("PNG row is too large");
         }
-        const size_t rowSize = std::max<size_t>(BLOCK_BYTES, maxRowLimit);
-        if (row_.size() < rowSize) {
-            row_.resize(rowSize);
+        // For large non-interlaced streams inflate one block ahead while a
+        // worker thread unfilters the previous block into the raster.
+        pipeline_ = interlace_ == 0 && threads > 1 && height_ > 1
+            && expected_ >= PIPELINE_MIN_BYTES
+            && rowBytes_ <= PIPELINE_MAX_ROW_BYTES;
+        blockBytes_ = pipeline_ ? PIPELINE_BLOCK_BYTES : BLOCK_BYTES;
+        const size_t rowSize = std::max<size_t>(blockBytes_, maxRowLimit);
+        if (rowBuffers_[0].size() < rowSize) {
+            rowBuffers_[0].resize(rowSize);
         }
+        if (pipeline_) {
+            if (rowBuffers_[1].size() < rowSize) {
+                rowBuffers_[1].resize(rowSize);
+            }
+            if (!startPipeline(threads)) {
+                pipeline_ = false;
+                blockBytes_ = BLOCK_BYTES;
+            }
+        }
+        activeRow_ = 0;
         if (!inited_) {
             if (inflateInit(&zs_) != Z_OK) {
                 throw std::runtime_error("cannot initialize zlib");
@@ -319,12 +341,16 @@ public:
         zs_.next_in = const_cast<Bytef*>(data);
         zs_.avail_in = static_cast<uInt>(size);
         while (zs_.avail_in != 0) {
-            const size_t cap = blockCapacity();
+            size_t cap = blockCapacity();
             if (cap != 0) {
                 if (filled_ == cap) {
                     processBlock();
+                    cap = blockCapacity();
+                    if (cap == 0) {
+                        continue;
+                    }
                 }
-                zs_.next_out = row_.data() + filled_;
+                zs_.next_out = currentRow() + filled_;
                 zs_.avail_out = static_cast<uInt>(cap - filled_);
                 const uInt before = zs_.avail_out;
                 const int result = inflate(&zs_, Z_NO_FLUSH);
@@ -393,7 +419,7 @@ public:
             throw std::runtime_error("corrupt PNG image data");
         }
         while (!done_) {
-            const size_t cap = blockCapacity();
+            size_t cap = blockCapacity();
             uint8_t discard[256];
             if (cap == 0) {
                 zs_.next_in = nullptr;
@@ -418,10 +444,14 @@ public:
             }
             if (filled_ == cap) {
                 processBlock();
+                cap = blockCapacity();
+                if (cap == 0) {
+                    continue;
+                }
             }
             zs_.next_in = nullptr;
             zs_.avail_in = 0;
-            zs_.next_out = row_.data() + filled_;
+            zs_.next_out = currentRow() + filled_;
             zs_.avail_out = static_cast<uInt>(cap - filled_);
             const uInt before = zs_.avail_out;
             const int result = inflate(&zs_, Z_FINISH);
@@ -469,10 +499,194 @@ public:
         if (static_cast<uint64_t>(zs_.total_out) != expected_) {
             throw std::runtime_error("PNG image data size does not match IHDR");
         }
+        finishPipeline();
     }
 
 private:
     static constexpr size_t BLOCK_BYTES = 256ULL * 1024U;
+    // Larger blocks amortize waking the persistent strip workers.
+    static constexpr size_t PIPELINE_BLOCK_BYTES = 1024ULL * 1024U;
+    // Below this filtered size spawning an unfilter thread costs more than
+    // the overlap saves.
+    static constexpr uint64_t PIPELINE_MIN_BYTES = 8ULL * 1024U * 1024U;
+    // Do not duplicate very wide row buffers just to overlap one row.
+    static constexpr size_t PIPELINE_MAX_ROW_BYTES = 4ULL * 1024U * 1024U;
+
+    struct PipelineJob
+    {
+        const uint8_t* data{ nullptr };
+        uint32_t rows{ 0 };
+        uint32_t startRow{ 0 };
+        size_t slot{ 0 };
+    };
+
+    uint8_t* currentRow()
+    {
+        return rowBuffers_[activeRow_].data();
+    }
+
+    bool startPipeline(size_t threads)
+    {
+        jobs_.clear();
+        busy_ = { false, false };
+        error_ = nullptr;
+        stop_ = false;
+        pipelineStrips_.reset();
+        size_t strips = threads > 1 ? threads - 1U : 1U;
+        strips = std::min(strips, MAX_UNFILTER_STRIPS);
+        strips = std::min(strips, rowBytes_
+            / std::max<size_t>(64U, bpp_));
+        const size_t rowsPerBlock = std::max<size_t>(
+            1U, blockBytes_ / std::max<size_t>(1U, rowLimit_));
+        strips = std::min(strips, rowsPerBlock);
+        if (strips >= 2) {
+            try {
+                pipelineStrips_.reset(
+                    new UnfilterStripWorkers(strips, rowBytes_, bpp_));
+            } catch (...) {
+                pipelineStrips_.reset();
+            }
+        }
+        try {
+            pipelineWorker_ = std::thread([this]() { runPipeline(); });
+        } catch (...) {
+            pipelineStrips_.reset();
+            return false;
+        }
+        return true;
+    }
+
+    void runPipeline()
+    {
+        std::unique_lock<std::mutex> lock(pipelineMutex_);
+        for (;;) {
+            pipelineWorkCv_.wait(lock, [this]() {
+                return stop_ || !jobs_.empty();
+            });
+            if (error_ != nullptr) {
+                return;
+            }
+            if (jobs_.empty()) {
+                if (stop_) {
+                    return;
+                }
+                continue;
+            }
+            const PipelineJob job = jobs_.front();
+            jobs_.pop_front();
+            lock.unlock();
+            try {
+                const uint8_t* prev = job.startRow == 0 ? nullptr
+                    : raw_
+                        + (static_cast<size_t>(job.startRow) - 1U) * rowBytes_;
+                uint8_t* dst =
+                    raw_ + static_cast<size_t>(job.startRow) * rowBytes_;
+                if (pipelineStrips_) {
+                    pipelineStrips_->run(job.data, job.rows, dst, prev);
+                } else {
+                    unfilter_rows(job.data, rowBytes_, job.rows, dst, bpp_,
+                                  prev);
+                }
+            } catch (...) {
+                lock.lock();
+                error_ = std::current_exception();
+                pipelineDoneCv_.notify_all();
+                return;
+            }
+            lock.lock();
+            busy_[job.slot] = false;
+            pipelineDoneCv_.notify_all();
+        }
+    }
+
+    void submitPipelineBlock(size_t rows)
+    {
+        const size_t slot = activeRow_;
+        const size_t nextSlot = slot ^ 1U;
+        const uint32_t startRow = py_;
+        if (static_cast<uint64_t>(startRow) + rows > height_) {
+            throw std::runtime_error(
+                "PNG image data is larger than IHDR declares");
+        }
+        {
+            std::lock_guard<std::mutex> lock(pipelineMutex_);
+            if (error_ != nullptr) {
+                const std::exception_ptr error = error_;
+                std::rethrow_exception(error);
+            }
+            busy_[slot] = true;
+            jobs_.push_back(PipelineJob{
+                currentRow(), static_cast<uint32_t>(rows), startRow, slot });
+        }
+        pipelineWorkCv_.notify_one();
+        py_ += static_cast<uint32_t>(rows);
+        filled_ = 0;
+        activeRow_ = nextSlot;
+        // Do not overwrite the other block until its unfilter has finished.
+        std::unique_lock<std::mutex> lock(pipelineMutex_);
+        pipelineDoneCv_.wait(lock, [this, nextSlot]() {
+            return !busy_[nextSlot] || error_ != nullptr;
+        });
+        if (error_ != nullptr) {
+            const std::exception_ptr error = error_;
+            lock.unlock();
+            std::rethrow_exception(error);
+        }
+    }
+
+    void finishPipeline()
+    {
+        if (!pipelineWorker_.joinable()) {
+            return;
+        }
+        std::exception_ptr error;
+        {
+            std::unique_lock<std::mutex> lock(pipelineMutex_);
+            pipelineDoneCv_.wait(lock, [this]() {
+                return (!busy_[0] && !busy_[1] && jobs_.empty())
+                    || error_ != nullptr;
+            });
+            error = error_;
+            stop_ = true;
+        }
+        pipelineWorkCv_.notify_all();
+        pipelineWorker_.join();
+        {
+            std::lock_guard<std::mutex> lock(pipelineMutex_);
+            jobs_.clear();
+            busy_ = { false, false };
+            error_ = nullptr;
+            stop_ = false;
+        }
+        pipeline_ = false;
+        pipelineStrips_.reset();
+        if (error != nullptr) {
+            std::rethrow_exception(error);
+        }
+    }
+
+    void shutdownPipeline()
+    {
+        if (pipelineWorker_.joinable()) {
+            {
+                std::lock_guard<std::mutex> lock(pipelineMutex_);
+                stop_ = true;
+                jobs_.clear();
+            }
+            pipelineWorkCv_.notify_all();
+            pipelineDoneCv_.notify_all();
+            pipelineWorker_.join();
+        }
+        pipelineStrips_.reset();
+        {
+            std::lock_guard<std::mutex> lock(pipelineMutex_);
+            jobs_.clear();
+            busy_ = { false, false };
+            error_ = nullptr;
+            stop_ = false;
+        }
+        pipeline_ = false;
+    }
 
     void fail()
     {
@@ -496,7 +710,7 @@ private:
         if (remaining == 0 || rowLimit_ == 0) {
             return 0;
         }
-        size_t rows = std::max<size_t>(1, BLOCK_BYTES / rowLimit_);
+        size_t rows = std::max<size_t>(1, blockBytes_ / rowLimit_);
         rows = std::min(rows, remaining);
         return rows * rowLimit_;
     }
@@ -524,6 +738,10 @@ private:
             return;
         }
         const size_t rows = filled_ / rowLimit_;
+        if (pipeline_) {
+            submitPipelineBlock(rows);
+            return;
+        }
         if (interlace_ != 0) {
             if (passIndex_ >= passes_.size()) {
                 throw std::runtime_error(
@@ -539,7 +757,7 @@ private:
             const uint8_t* firstPrev = py_ == 0 ? nullptr
                 : passRaw_.get()
                     + static_cast<size_t>(py_ - 1) * pass.rowBytes;
-            unfilter_rows(row_.data(), pass.rowBytes,
+            unfilter_rows(currentRow(), pass.rowBytes,
                           static_cast<uint32_t>(rows), dst, bpp_, firstPrev);
             py_ += static_cast<uint32_t>(rows);
             if (py_ == pass.height) {
@@ -557,7 +775,7 @@ private:
             const uint8_t* firstPrev = py_ == 0 ? nullptr
                 : raw_ + static_cast<size_t>(py_ - 1) * rowBytes_;
             unfilter_rows(
-                row_.data(), rowBytes_, static_cast<uint32_t>(rows), dst,
+                currentRow(), rowBytes_, static_cast<uint32_t>(rows), dst,
                 bpp_, firstPrev);
             py_ += static_cast<uint32_t>(rows);
         }
@@ -582,7 +800,19 @@ private:
     uint64_t expected_{ 0 };
     size_t rowLimit_{ 0 };
     size_t filled_{ 0 };
-    std::vector<uint8_t> row_;
+    size_t blockBytes_{ BLOCK_BYTES };
+    std::array<std::vector<uint8_t>, 2> rowBuffers_;
+    size_t activeRow_{ 0 };
+    bool pipeline_{ false };
+    std::array<bool, 2> busy_{ false, false };
+    std::deque<PipelineJob> jobs_;
+    std::mutex pipelineMutex_;
+    std::condition_variable pipelineWorkCv_;
+    std::condition_variable pipelineDoneCv_;
+    std::thread pipelineWorker_;
+    std::unique_ptr<UnfilterStripWorkers> pipelineStrips_;
+    std::exception_ptr error_;
+    bool stop_{ false };
     std::unique_ptr<uint8_t[]> passRaw_;
     size_t passRawCapacity_{ 0 };
 };
@@ -1675,8 +1905,11 @@ read_png(const fs::path& path, const ReadOptions& options)
         image.raw.resize(static_cast<size_t>(image.rowBytes) * image.height);
         animationRawBytes = image.raw.size();
         streamDecoder.reset(new RowInflate);
+        // Animated input parallelizes across frames in the frame pool, so
+        // keep the default image stream on one thread.
         streamDecoder->init(image.width, image.height, image.bitDepth,
-                            image.channels, image.interlace, image.raw.data());
+                            image.channels, image.interlace, image.raw.data(),
+                            image.animated ? 1U : decodeThreads);
     };
 
     auto submit_pending_frame = [&](size_t index) {
@@ -2299,9 +2532,12 @@ read_png(const fs::path& path, const ReadOptions& options)
     pibpData.clear();
     pibpData.shrink_to_fit();
     // The filtered scanlines and decoded raster share one buffer; each row
-    // moves down by its filter byte as it is unfiltered.
-    unfilter_rows(buffer.data(), image.rowBytes, image.height,
-                  buffer.data(), bytesPerPixel);
+    // moves down by its filter byte as it is unfiltered.  Large rasters use
+    // horizontal strip wavefront workers; source rows are staged in bounded
+    // blocks because the destination shifts over the source.
+    unfilter_rows_parallel(buffer.data(), image.rowBytes, image.height,
+                           buffer.data(), bytesPerPixel, nullptr,
+                           decodeThreads);
     buffer.resize(image.rowBytes * static_cast<size_t>(image.height));
     image.raw = std::move(buffer);
     validate_palette_indices(image, paletteEntries);
