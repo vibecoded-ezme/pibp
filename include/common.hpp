@@ -1,17 +1,176 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace pibp
 {
 namespace fs = std::filesystem;
+
+// Byte buffer for decoded rasters and inflate targets.  Unlike std::vector,
+// resizing does not zero-initialise new storage; every caller must fill the
+// requested bytes before reading them.  This avoids a full-raster memset (and
+// its page faults) on decode paths that overwrite every byte immediately.
+class RawBuffer
+{
+public:
+    using value_type = uint8_t;
+
+    RawBuffer() noexcept = default;
+    explicit RawBuffer(size_t size)
+    {
+        resize(size);
+    }
+    ~RawBuffer()
+    {
+        delete[] data_;
+    }
+    RawBuffer(const RawBuffer& other)
+    {
+        if (other.size_ != 0) {
+            resize(other.size_);
+            std::memcpy(data_, other.data_, other.size_);
+        }
+    }
+    RawBuffer& operator=(const RawBuffer& other)
+    {
+        if (this != &other) {
+            resize(other.size_);
+            if (size_ != 0) {
+                std::memcpy(data_, other.data_, other.size_);
+            }
+        }
+        return *this;
+    }
+    RawBuffer(RawBuffer&& other) noexcept
+        : data_(other.data_), size_(other.size_), capacity_(other.capacity_)
+    {
+        other.data_ = nullptr;
+        other.size_ = 0;
+        other.capacity_ = 0;
+    }
+    RawBuffer& operator=(RawBuffer&& other) noexcept
+    {
+        if (this != &other) {
+            delete[] data_;
+            data_ = other.data_;
+            size_ = other.size_;
+            capacity_ = other.capacity_;
+            other.data_ = nullptr;
+            other.size_ = 0;
+            other.capacity_ = 0;
+        }
+        return *this;
+    }
+    // Compatibility with callers that construct an image from a vector.
+    RawBuffer& operator=(const std::vector<uint8_t>& other)
+    {
+        resize(other.size());
+        if (size_ != 0) {
+            std::memcpy(data_, other.data(), size_);
+        }
+        return *this;
+    }
+    RawBuffer& operator=(std::vector<uint8_t>&& other)
+    {
+        resize(other.size());
+        if (size_ != 0) {
+            std::memcpy(data_, other.data(), size_);
+        }
+        return *this;
+    }
+
+    uint8_t* data() noexcept { return data_; }
+    const uint8_t* data() const noexcept { return data_; }
+    size_t size() const noexcept { return size_; }
+    bool empty() const noexcept { return size_ == 0; }
+    uint8_t& operator[](size_t index) noexcept { return data_[index]; }
+    const uint8_t& operator[](size_t index) const noexcept
+    {
+        return data_[index];
+    }
+    uint8_t* begin() noexcept { return data_; }
+    uint8_t* end() noexcept { return data_ != nullptr ? data_ + size_ : data_; }
+    const uint8_t* begin() const noexcept { return data_; }
+    const uint8_t* end() const noexcept
+    {
+        return data_ != nullptr ? data_ + size_ : data_;
+    }
+
+    // Leaves newly added bytes uninitialised.
+    void resize(size_t size)
+    {
+        if (size > capacity_) {
+            reallocate(size);
+        }
+        size_ = size;
+    }
+    void reserve(size_t capacity)
+    {
+        if (capacity > capacity_) {
+            reallocate(capacity);
+        }
+    }
+    void assign(size_t size, uint8_t value)
+    {
+        resize(size);
+        if (size_ != 0) {
+            std::memset(data_, value, size_);
+        }
+    }
+    void clear() noexcept { size_ = 0; }
+    // Fault pages in on the calling thread without writing the whole buffer.
+    // Use before handing a large buffer to multiple worker threads; concurrent
+    // first-touch faults contend in the kernel.
+    void prefault()
+    {
+        for (size_t offset = 0; offset < size_; offset += 4096U) {
+            data_[offset] = 0;
+        }
+    }
+    void shrink_to_fit()
+    {
+        if (size_ == capacity_) {
+            return;
+        }
+        if (size_ == 0) {
+            delete[] data_;
+            data_ = nullptr;
+            capacity_ = 0;
+            return;
+        }
+        uint8_t* fresh = new uint8_t[size_];
+        std::memcpy(fresh, data_, size_);
+        delete[] data_;
+        data_ = fresh;
+        capacity_ = size_;
+    }
+
+private:
+    void reallocate(size_t capacity)
+    {
+        uint8_t* fresh = new uint8_t[capacity];
+        if (size_ != 0) {
+            std::memcpy(fresh, data_, std::min(size_, capacity));
+        }
+        delete[] data_;
+        data_ = fresh;
+        capacity_ = capacity;
+    }
+
+    uint8_t* data_{ nullptr };
+    size_t size_{ 0 };
+    size_t capacity_{ 0 };
+};
 
 static_assert(sizeof(std::size_t) >= 8, "pibp requires a 64-bit size_t");
 
@@ -27,7 +186,7 @@ constexpr uint64_t MAX_FILTERED_BYTES = MAX_RAW_BYTES + 1024ULL * 1024;
 // Buffered generic-PNG decode is used only when the complete compressed
 // stream, filtered raster and raw raster fit in this budget; this keeps peak
 // RSS below roughly 100 MiB while using libdeflate for small images.
-constexpr uint64_t MAX_BUFFERED_DECODE_BYTES = 88ULL * 1024 * 1024;
+constexpr uint64_t MAX_BUFFERED_DECODE_BYTES = 96ULL * 1024 * 1024;
 constexpr uint64_t MAX_COMPRESSED_BYTES = 512ULL * 1024 * 1024;
 constexpr uint64_t MAX_APNG_FRAME_BYTES = 256ULL * 1024 * 1024;
 // Total compressed bytes accepted across all APNG frames.  This is separate

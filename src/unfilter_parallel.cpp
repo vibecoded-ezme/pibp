@@ -14,9 +14,8 @@ namespace pibp
 {
 namespace
 {
-// Row sets smaller than this decode faster on the serial path; spawning the
-// strip workers costs more than the work saved.
-constexpr uint64_t MIN_PARALLEL_BYTES = 4ULL * 1024U * 1024U;
+// Row sets smaller than this decode faster on the serial path.
+constexpr uint64_t MIN_PARALLEL_BYTES = UNFILTER_PARALLEL_MIN_BYTES;
 // Measurements saturate at four to eight strips (memory bandwidth and
 // per-row handoff latency); more strips do not reduce time.
 constexpr size_t MAX_STRIPS = MAX_UNFILTER_STRIPS;
@@ -204,9 +203,9 @@ unfilter_rows_parallel(const uint8_t* filtered,
         }
     }
 
-    std::vector<uint8_t> scratch;
+    std::unique_ptr<uint8_t[]> scratch;
     if (staged) {
-        scratch.resize(blockRows * stride);
+        scratch.reset(new uint8_t[blockRows * stride]);
     }
 
     std::vector<ProgressFlag> progress(strips);
@@ -227,12 +226,12 @@ unfilter_rows_parallel(const uint8_t* filtered,
                 const size_t begin = std::min(blockBytes, chunk * k);
                 const size_t end = std::min(blockBytes, begin + chunk);
                 if (end > begin) {
-                    std::memcpy(scratch.data() + begin,
+                    std::memcpy(scratch.get() + begin,
                                 blockFiltered + begin, end - begin);
                 }
                 progress[k].value.store(0, std::memory_order_relaxed);
                 barrier.wait();
-                blockFiltered = scratch.data();
+                blockFiltered = scratch.get();
             }
             uint8_t* blockRaw =
                 raw + static_cast<size_t>(y0) * rowBytes;

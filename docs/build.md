@@ -129,11 +129,11 @@ cmake --build build-musl -j
 
 `make musl` enables mimalloc by default.  Static musl builds measured with
 Clang 23.1.7 and an `x86_64-linux-musl` cross sysroot showed mimalloc reducing
-parallel `piBP` decode time by about 27%, 1024×1024 encoding time by about 13%,
-large-image encoding time by about 9%, smallest-image time by about 7%,
-single-thread Sub time by about 5%, and medium-image encoding time by about 4%.
-It costs up to roughly 31 MiB of additional peak RSS.  Disable it with
-`make musl MUSL_MIMALLOC=0`.
+parallel `piBP` decode time by about 24%, smallest-image time by about 13%,
+1024×1024 encoding time by about 8%, medium-image encoding time by about 7%,
+single-thread Sub time by about 4%, and large-image encoding time by about 1%.
+It adds up to roughly 20 MiB of additional peak RSS on encoder workloads and
+27 MiB on parallel decode.  Disable it with `make musl MUSL_MIMALLOC=0`.
 
 ## Static musl with clang
 
@@ -167,18 +167,19 @@ libdeflate handles the paths where the whole input is available:
 - non-interlaced single-chunk and `--cutoff` encoding,
 - APNG frame compression,
 - `piBP` chunk decompression,
-- buffered decode of small non-interlaced, non-animated PNGs,
+- buffered decode of small non-animated PNGs (including interlaced input),
 - PNG CRC-32 and zlib Adler-32 checksums.
 
 zlib-ng provides the streaming API used by the independent-chunk compressor,
 by `--interlace` single-stream encoding, and by PNG decode when the small-image
-buffered path is not selected (larger images, interlaced input, and APNG).  Parallel `piBP` decompression is provided
+buffered path is not selected (larger or weakly compressed images and APNG
+default streams).  Parallel `piBP` decompression is provided
 by the bundled `include/pidb.h` engine.  On the 569-file sample (4.30 GB raw; all 569
-files encoded; measured with pibp 0.7.1), the parallel default encoded in
-16.3 s wall time and produced 808.399 MB.  Forcing a single stream with
-`--cutoff 131072` took 39.3 s wall time with 29% less CPU and produced
+files encoded; measured with pibp 0.7.2), the parallel default encoded in
+15.6 s wall time and produced 808.399 MB.  Forcing a single stream with
+`--cutoff 131072` took 38.6 s wall time with 30% less CPU and produced
 797.358 MB, 1.37% smaller.  Across 181 valid APNG files (13.19 GB raw with
-frames), encoding took 19.6 s and produced 1151.521 MB at 671.7 MB/s wall.
+frames), encoding took 18.2 s and produced 1151.521 MB at 726.6 MB/s wall.
 Details and per-size results are in
 [developer benchmarks](benchmarks-dev.md#compression-backends).
 

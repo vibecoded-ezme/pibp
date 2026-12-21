@@ -162,35 +162,124 @@ chunk_needs_payload(const std::array<char, 4>& type)
         || type_is(type, "acTL") || type_is(type, "fcTL");
 }
 
+template <size_t PixelBytes>
 void
-scatter_pass_raw(const uint8_t* passRaw,
-                 const PassLayout& pass,
-                 uint8_t bitDepth,
-                 size_t pixelBytes,
-                 size_t rowBytes,
-                 uint8_t* raw)
+scatter_pixels_raw(const uint8_t* passRaw,
+                   const PassLayout& pass,
+                   uint32_t firstRow,
+                   uint32_t rowCount,
+                   size_t rowBytes,
+                   uint8_t* raw)
 {
+    const size_t step = static_cast<size_t>(pass.dx) * PixelBytes;
+    const size_t first = static_cast<size_t>(pass.x0) * PixelBytes;
+    for (uint32_t r = 0; r < rowCount; ++r) {
+        const uint32_t py = firstRow + r;
+        const uint8_t* src = passRaw
+            + static_cast<size_t>(r) * pass.rowBytes;
+        const uint32_t y = pass.y0 + py * pass.dy;
+        uint8_t* dst = raw + static_cast<size_t>(y) * rowBytes + first;
+        for (uint32_t px = 0; px < pass.width; ++px) {
+            std::memcpy(dst, src, PixelBytes);
+            src += PixelBytes;
+            dst += step;
+        }
+    }
+}
+
+void
+clear_interlaced_padding(uint8_t* raw,
+                         uint32_t width,
+                         uint32_t height,
+                         size_t rowBytes,
+                         uint8_t bitDepth,
+                         uint8_t channels)
+{
+    if (bitDepth >= 8 || rowBytes == 0) {
+        return;
+    }
+    const uint64_t rowBits = static_cast<uint64_t>(width) * channels
+        * bitDepth;
+    const unsigned usedBits = static_cast<unsigned>(rowBits % 8U);
+    if (usedBits == 0) {
+        return;
+    }
+    const uint8_t mask = static_cast<uint8_t>(0xFFU << (8U - usedBits));
+    for (uint32_t y = 0; y < height; ++y) {
+        uint8_t* row = raw + static_cast<size_t>(y) * rowBytes;
+        row[rowBytes - 1] = static_cast<uint8_t>(row[rowBytes - 1] & mask);
+    }
+}
+
+void
+scatter_pass_rows_raw(const uint8_t* passRaw,
+                      const PassLayout& pass,
+                      uint32_t firstRow,
+                      uint32_t rowCount,
+                      uint8_t bitDepth,
+                      size_t pixelBytes,
+                      size_t rowBytes,
+                      uint8_t* raw)
+{
+    if (rowCount == 0) {
+        return;
+    }
     if (bitDepth >= 8) {
-        for (uint32_t py = 0; py < pass.height; ++py) {
-            const uint8_t* src = passRaw
-                + static_cast<size_t>(py) * pass.rowBytes;
-            const uint32_t y = pass.y0 + py * pass.dy;
-            uint8_t* dst = raw + static_cast<size_t>(y) * rowBytes;
-            for (uint32_t px = 0; px < pass.width; ++px) {
-                const uint32_t x = pass.x0 + px * pass.dx;
-                std::memcpy(dst + static_cast<size_t>(x) * pixelBytes,
-                            src + static_cast<size_t>(px) * pixelBytes,
-                            pixelBytes);
+        if (pass.dx == 1) {
+            for (uint32_t r = 0; r < rowCount; ++r) {
+                const uint32_t py = firstRow + r;
+                const uint32_t y = pass.y0 + py * pass.dy;
+                std::memcpy(raw + static_cast<size_t>(y) * rowBytes,
+                            passRaw + static_cast<size_t>(r) * pass.rowBytes,
+                            static_cast<size_t>(pass.width) * pixelBytes);
             }
+            return;
+        }
+        switch (pixelBytes) {
+            case 1:
+                scatter_pixels_raw<1>(passRaw, pass, firstRow, rowCount,
+                                      rowBytes, raw);
+                return;
+            case 2:
+                scatter_pixels_raw<2>(passRaw, pass, firstRow, rowCount,
+                                      rowBytes, raw);
+                return;
+            case 3:
+                scatter_pixels_raw<3>(passRaw, pass, firstRow, rowCount,
+                                      rowBytes, raw);
+                return;
+            case 4:
+                scatter_pixels_raw<4>(passRaw, pass, firstRow, rowCount,
+                                      rowBytes, raw);
+                return;
+            case 6:
+                scatter_pixels_raw<6>(passRaw, pass, firstRow, rowCount,
+                                      rowBytes, raw);
+                return;
+            default:
+                scatter_pixels_raw<8>(passRaw, pass, firstRow, rowCount,
+                                      rowBytes, raw);
+                return;
+        }
+    }
+
+    if (pass.dx == 1) {
+        for (uint32_t r = 0; r < rowCount; ++r) {
+            const uint32_t py = firstRow + r;
+            const uint32_t y = pass.y0 + py * pass.dy;
+            std::memcpy(raw + static_cast<size_t>(y) * rowBytes,
+                        passRaw + static_cast<size_t>(r) * pass.rowBytes,
+                        pass.rowBytes);
         }
         return;
     }
 
     // Sub-byte pixels (grayscale or palette) are packed MSB first.
     const unsigned mask = (1U << bitDepth) - 1U;
-    for (uint32_t py = 0; py < pass.height; ++py) {
+    for (uint32_t r = 0; r < rowCount; ++r) {
+        const uint32_t py = firstRow + r;
         const uint8_t* src = passRaw
-            + static_cast<size_t>(py) * pass.rowBytes;
+            + static_cast<size_t>(r) * pass.rowBytes;
         const uint32_t y = pass.y0 + py * pass.dy;
         uint8_t* dst = raw + static_cast<size_t>(y) * rowBytes;
         for (uint32_t px = 0; px < pass.width; ++px) {
@@ -211,6 +300,18 @@ scatter_pass_raw(const uint8_t* passRaw,
                 cleared | static_cast<uint8_t>(value << dstShift));
         }
     }
+}
+
+void
+scatter_pass_raw(const uint8_t* passRaw,
+                 const PassLayout& pass,
+                 uint8_t bitDepth,
+                 size_t pixelBytes,
+                 size_t rowBytes,
+                 uint8_t* raw)
+{
+    scatter_pass_rows_raw(passRaw, pass, 0, pass.height, bitDepth, pixelBytes,
+                          rowBytes, raw);
 }
 
 // Inflate and unfilter one image or frame incrementally.  Rows are produced
@@ -505,7 +606,7 @@ public:
 private:
     static constexpr size_t BLOCK_BYTES = 256ULL * 1024U;
     // Larger blocks amortize waking the persistent strip workers.
-    static constexpr size_t PIPELINE_BLOCK_BYTES = 1024ULL * 1024U;
+    static constexpr size_t PIPELINE_BLOCK_BYTES = 2ULL * 1024U * 1024U;
     // Below this filtered size spawning an unfilter thread costs more than
     // the overlap saves.
     static constexpr uint64_t PIPELINE_MIN_BYTES = 8ULL * 1024U * 1024U;
@@ -801,7 +902,7 @@ private:
     size_t rowLimit_{ 0 };
     size_t filled_{ 0 };
     size_t blockBytes_{ BLOCK_BYTES };
-    std::array<std::vector<uint8_t>, 2> rowBuffers_;
+    std::array<RawBuffer, 2> rowBuffers_;
     size_t activeRow_{ 0 };
     bool pipeline_{ false };
     std::array<bool, 2> busy_{ false, false };
@@ -872,13 +973,13 @@ parse_pibp(const std::vector<uint8_t>& data, PibpInfo& info)
 }
 
 void
-decode_frame_rectangle(const std::vector<uint8_t>& compressed,
+decode_frame_rectangle(const RawBuffer& compressed,
                        uint32_t width,
                        uint32_t height,
                        uint8_t bitDepth,
                        uint8_t channels,
                        uint8_t interlace,
-                       std::vector<uint8_t>& raw,
+                       RawBuffer& raw,
                        FrameDecoderState& state)
 {
     const uint64_t bitsPerPixel = static_cast<uint64_t>(channels) * bitDepth;
@@ -910,7 +1011,8 @@ decode_frame_rectangle(const std::vector<uint8_t>& compressed,
         // Decode genuinely compressed frame streams in place, like the
         // buffered default image path.  Stored/weakly compressed frames have
         // less memory traffic through the streaming row decoder.
-        std::vector<uint8_t> buffer(filteredSize);
+        RawBuffer buffer;
+        buffer.resize(filteredSize);
         size_t actualIn = 0;
         size_t actualOut = 0;
         const RawDecompressor::ZlibStatus status =
@@ -938,11 +1040,15 @@ decode_frame_rectangle(const std::vector<uint8_t>& compressed,
         return;
     }
 
-    raw.assign(rowBytes * static_cast<size_t>(height), 0);
+    raw.resize(rowBytes * static_cast<size_t>(height));
     state.inflate.init(width, height, bitDepth, channels, interlace,
                        raw.data());
     state.inflate.feed(compressed.data(), compressed.size());
     state.inflate.finish();
+    if (interlace != 0) {
+        clear_interlaced_padding(raw.data(), width, height, rowBytes,
+                                 bitDepth, channels);
+    }
 }
 
 struct FrameDecodeTask
@@ -954,7 +1060,7 @@ struct FrameDecodeTask
     uint8_t channels{ 0 };
     uint8_t interlace{ 0 };
     size_t rawBytes{ 0 };
-    std::vector<uint8_t> compressed;
+    RawBuffer compressed;
 };
 
 // Decode independent APNG frame rectangles on worker threads.  Compressed
@@ -964,7 +1070,7 @@ class FrameDecodePool
 {
 public:
     FrameDecodePool(size_t workers,
-                    std::vector<std::vector<uint8_t>>& outputs,
+                    std::vector<RawBuffer>& outputs,
                     size_t maxPending,
                     size_t compressedBudget,
                     size_t workBudget)
@@ -1091,7 +1197,7 @@ private:
                 }
             }
             const size_t bytes = task.compressed.size();
-            std::vector<uint8_t>().swap(task.compressed);
+            task.compressed = RawBuffer();
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 if (rawCounted) {
@@ -1119,7 +1225,7 @@ private:
         threads_.clear();
     }
 
-    std::vector<std::vector<uint8_t>>* outputs_;
+    std::vector<RawBuffer>* outputs_;
     size_t maxPending_;
     size_t budget_;
     size_t workBudget_;
@@ -1137,7 +1243,7 @@ private:
 
 void
 decode_animation_frames(Image& image,
-                        std::vector<std::vector<uint8_t>>& frameData,
+                        std::vector<RawBuffer>& frameData,
                         uint8_t interlace,
                         uint64_t& totalRaw,
                         size_t threads)
@@ -1186,7 +1292,7 @@ decode_animation_frames(Image& image,
         }
         return;
     }
-    std::vector<std::vector<uint8_t>> decoded(image.frames.size());
+    std::vector<RawBuffer> decoded(image.frames.size());
     FrameDecodePool pool(workers, decoded, workers * 2U,
                          MAX_APNG_FRAME_DECODE_BYTES,
                          MAX_APNG_FRAME_DECODE_WORK_BYTES);
@@ -1215,23 +1321,32 @@ validate_palette_row(const uint8_t* row,
                      uint8_t bitDepth,
                      uint32_t paletteEntries)
 {
+    // Every sample value is valid when the palette fills the bit depth.
+    if (paletteEntries >= (1U << bitDepth)) {
+        return;
+    }
     if (bitDepth == 8) {
+        uint8_t maxValue = 0;
         for (uint32_t x = 0; x < width; ++x) {
-            if (row[x] >= paletteEntries) {
-                throw std::runtime_error("PNG palette index out of range");
-            }
+            const uint8_t value = row[x];
+            maxValue = value > maxValue ? value : maxValue;
+        }
+        if (maxValue >= paletteEntries) {
+            throw std::runtime_error("PNG palette index out of range");
         }
         return;
     }
     const unsigned mask = (1U << bitDepth) - 1U;
+    uint8_t maxValue = 0;
     for (uint32_t x = 0; x < width; ++x) {
         const size_t bit = static_cast<size_t>(x) * bitDepth;
         const unsigned shift = 8U - bitDepth
             - static_cast<unsigned>(bit % 8U);
         const unsigned value = (row[bit / 8U] >> shift) & mask;
-        if (value >= paletteEntries) {
-            throw std::runtime_error("PNG palette index out of range");
-        }
+        maxValue = value > maxValue ? static_cast<uint8_t>(value) : maxValue;
+    }
+    if (maxValue >= paletteEntries) {
+        throw std::runtime_error("PNG palette index out of range");
     }
 }
 
@@ -1417,12 +1532,12 @@ pidb_decode_inflate(const void* input,
 // metadata does not exactly match the image; the caller rejects the file.
 bool
 decode_chunked(const Image& image,
-               const std::vector<uint8_t>& compressed,
+               const RawBuffer& compressed,
                const std::vector<uint32_t>& chunkSizes,
                const std::vector<uint8_t>& pibpData,
                size_t filteredSize,
                size_t threadLimit,
-               std::vector<uint8_t>& raw,
+               RawBuffer& raw,
                size_t& chunkCount)
 {
     const uint32_t height = image.height;
@@ -1524,7 +1639,10 @@ decode_chunked(const Image& image,
         std::max<size_t>(1, (static_cast<size_t>(channels) * bitDepth
                              + 7U) / 8U));
     std::vector<uint32_t> adlers(groups.size(), 0);
-    raw.assign(rowBytes * static_cast<size_t>(height), 0);
+    raw.resize(rowBytes * static_cast<size_t>(height));
+    if (workers > 1) {
+        raw.prefault();
+    }
 
     std::vector<pidb_block> blocks(groups.size());
     for (size_t i = 0; i < groups.size(); ++i) {
@@ -1860,10 +1978,10 @@ read_png(const fs::path& path, const ReadOptions& options)
     uint32_t nextSequence = 0;
     uint32_t frameControlCount = 0;
     uint32_t paletteEntries = 0;
-    std::vector<uint8_t> compressed;
     std::vector<uint32_t> idatSizes;
+    RawBuffer compressed;
     std::vector<uint8_t> pibpData;
-    std::vector<std::vector<uint8_t>> frameData;
+    std::vector<RawBuffer> frameData;
     constexpr size_t NO_FRAME = std::numeric_limits<size_t>::max();
     size_t currentFrame = NO_FRAME;
     bool currentFrameHasData = false;
@@ -1886,7 +2004,7 @@ read_png(const fs::path& path, const ReadOptions& options)
     uint64_t animationCompressedBytes = 0;
     const size_t decodeThreads = thread_count(options.threads);
     // decodedFrames must outlive framePool because workers write into it.
-    std::vector<std::vector<uint8_t>> decodedFrames;
+    std::vector<RawBuffer> decodedFrames;
     std::unique_ptr<FrameDecodePool> framePool;
     size_t framePoolWorkers = 0;
     std::unique_ptr<FrameDecoderState> singleFrameDecoder;
@@ -1902,7 +2020,17 @@ read_png(const fs::path& path, const ReadOptions& options)
     };
 
     auto start_stream_decoder = [&]() {
-        image.raw.resize(static_cast<size_t>(image.rowBytes) * image.height);
+        const size_t rawBytes = static_cast<size_t>(image.rowBytes)
+            * image.height;
+        image.raw.resize(rawBytes);
+        if (!image.animated && image.interlace == 0 && decodeThreads > 1
+            && image.height > 1
+            && static_cast<uint64_t>(image.height)
+                    * (static_cast<uint64_t>(image.rowBytes) + 1U)
+                >= 8ULL * 1024U * 1024U
+            && image.rowBytes <= 4ULL * 1024U * 1024U) {
+            image.raw.prefault();
+        }
         animationRawBytes = image.raw.size();
         streamDecoder.reset(new RowInflate);
         // Animated input parallelizes across frames in the frame pool, so
@@ -2094,8 +2222,7 @@ read_png(const fs::path& path, const ReadOptions& options)
                         && frameData[currentFrame].size()
                             <= MAX_COMPRESSED_BYTES - payload;
                     if (appendable) {
-                        std::vector<uint8_t>& target =
-                            frameData[currentFrame];
+                        RawBuffer& target = frameData[currentFrame];
                         const size_t start = target.size();
                         target.resize(start + payload);
                         if (payload != 0) {
@@ -2215,8 +2342,7 @@ read_png(const fs::path& path, const ReadOptions& options)
                 // and filtered raster separate full-image passes.  Keep it for
                 // genuinely compressed small images; stored or weakly
                 // compressed inputs are faster through the streaming decoder.
-                if (image.interlace == 0
-                    && reader.total_size() * 16U <= rawBytes * 15U
+                if (reader.total_size() * 16U <= rawBytes * 15U
                     && rawBytes + filteredSize + reader.total_size()
                         <= MAX_BUFFERED_DECODE_BYTES) {
                     bufferedDecodeCandidate = true;
@@ -2449,6 +2575,11 @@ read_png(const fs::path& path, const ReadOptions& options)
             }
         }
         image.deinterlaced = image.interlace == 1;
+        if (image.deinterlaced) {
+            clear_interlaced_padding(image.raw.data(), image.width,
+                                     image.height, image.rowBytes,
+                                     image.bitDepth, image.channels);
+        }
         image.interlace = 0;
         streamDecoder.reset();
         frameData.clear();
@@ -2465,7 +2596,7 @@ read_png(const fs::path& path, const ReadOptions& options)
             throw std::runtime_error(
                 "piBP metadata on an interlaced image is not supported");
         }
-        std::vector<uint8_t> decoded;
+        RawBuffer decoded;
         size_t decodedChunks = 0;
         if (!decode_chunked(image, compressed, idatSizes, pibpData,
                             filteredBytes, decodeThreads,
@@ -2499,13 +2630,15 @@ read_png(const fs::path& path, const ReadOptions& options)
     // The event loop selects one of the three decode paths above: streaming
     // decode, piBP chunked decode, or buffered libdeflate decode.  Only the
     // buffered path reaches here.
-    const uint8_t bytesPerPixel = static_cast<uint8_t>(
-        std::max<size_t>(1, (static_cast<size_t>(image.channels) * image.bitDepth + 7U) / 8U));
     // The header check bounded raw + filtered + input file size, so the
     // complete stream can be inflated with libdeflate within the small-
-    // image memory budget.  Decode directly into the filtered buffer and
-    // unfilter in place, then shrink it to the raw raster.
-    std::vector<uint8_t> buffer(filteredBytes);
+    // image memory budget.  Decode into a filtered buffer and unfilter into
+    // a separate raster; separate buffers let the parallel wavefront run
+    // without staging an overlapping source.
+    const uint8_t bytesPerPixel = static_cast<uint8_t>(
+        std::max<size_t>(1, (static_cast<size_t>(image.channels) * image.bitDepth + 7U) / 8U));
+    RawBuffer buffer;
+    buffer.resize(filteredBytes);
     RawDecompressor decompressor;
     size_t actualIn = 0;
     size_t actualOut = 0;
@@ -2531,15 +2664,85 @@ read_png(const fs::path& path, const ReadOptions& options)
     idatSizes.shrink_to_fit();
     pibpData.clear();
     pibpData.shrink_to_fit();
-    // The filtered scanlines and decoded raster share one buffer; each row
-    // moves down by its filter byte as it is unfiltered.  Large rasters use
-    // horizontal strip wavefront workers; source rows are staged in bounded
-    // blocks because the destination shifts over the source.
-    unfilter_rows_parallel(buffer.data(), image.rowBytes, image.height,
-                           buffer.data(), bytesPerPixel, nullptr,
-                           decodeThreads);
-    buffer.resize(image.rowBytes * static_cast<size_t>(image.height));
-    image.raw = std::move(buffer);
+    const size_t rawBytes = image.rowBytes * static_cast<size_t>(image.height);
+    if (image.interlace == 0
+        && (decodeThreads <= 1
+            || rawBytes < UNFILTER_PARALLEL_MIN_BYTES)) {
+        // Small or single-threaded rasters can unfilter in place without
+        // staging; the serial kernels move rows forward safely.
+        unfilter_rows_parallel(buffer.data(), image.rowBytes, image.height,
+                               buffer.data(), bytesPerPixel, nullptr,
+                               decodeThreads);
+        buffer.resize(rawBytes);
+        image.raw = std::move(buffer);
+        validate_palette_indices(image, paletteEntries);
+        return image;
+    }
+    RawBuffer output;
+    output.resize(rawBytes);
+    if (image.interlace == 0) {
+        output.prefault();
+        unfilter_rows_parallel(buffer.data(), image.rowBytes, image.height,
+                               output.data(), bytesPerPixel, nullptr,
+                               decodeThreads);
+    } else {
+        const std::array<PassLayout, 7> passes = adam7_layout(
+            image.width, image.height, image.bitDepth, image.channels);
+        const size_t pixelBytes = static_cast<size_t>(image.channels)
+            * image.bitDepth / 8U;
+        size_t offset = 0;
+        RawBuffer passRaw;
+        RawBuffer prevRow;
+        for (const PassLayout& pass : passes) {
+            if (pass.width == 0 || pass.height == 0) {
+                continue;
+            }
+            const size_t passStride = pass.rowBytes + 1U;
+            const size_t passBytes = static_cast<size_t>(pass.height)
+                * passStride;
+            const size_t blockRows = std::max<size_t>(1, std::min<size_t>(
+                pass.height,
+                (UNFILTER_PARALLEL_MIN_BYTES + pass.rowBytes - 1U)
+                    / std::max<size_t>(1, pass.rowBytes)));
+            uint32_t first = 0;
+            while (first < pass.height) {
+                const uint32_t rows = static_cast<uint32_t>(std::min<size_t>(
+                    blockRows, pass.height - first));
+                const size_t blockRawBytes = static_cast<size_t>(rows)
+                    * pass.rowBytes;
+                passRaw.resize(blockRawBytes);
+                if (decodeThreads > 1
+                    && blockRawBytes >= UNFILTER_PARALLEL_MIN_BYTES) {
+                    passRaw.prefault();
+                }
+                const uint8_t* prev = first == 0 ? nullptr : prevRow.data();
+                unfilter_rows_parallel(
+                    buffer.data() + offset
+                        + static_cast<size_t>(first) * passStride,
+                    pass.rowBytes, rows, passRaw.data(), bytesPerPixel, prev,
+                    decodeThreads);
+                scatter_pass_rows_raw(
+                    passRaw.data(), pass, first, rows, image.bitDepth,
+                    pixelBytes, image.rowBytes, output.data());
+                if (first + rows < pass.height) {
+                    prevRow.resize(pass.rowBytes);
+                    std::memcpy(
+                        prevRow.data(),
+                        passRaw.data() + static_cast<size_t>(rows - 1U)
+                            * pass.rowBytes,
+                        pass.rowBytes);
+                }
+                first += rows;
+            }
+            offset += passBytes;
+        }
+        clear_interlaced_padding(output.data(), image.width, image.height,
+                                 image.rowBytes, image.bitDepth,
+                                 image.channels);
+        image.deinterlaced = true;
+        image.interlace = 0;
+    }
+    image.raw = std::move(output);
     validate_palette_indices(image, paletteEntries);
     return image;
 }

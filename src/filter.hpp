@@ -144,7 +144,7 @@ void filter_one_pass(const uint8_t* raw,
                      size_t bpp,
                      int mode,
                      FilterScratch& scratch,
-                     std::vector<uint8_t>& passRaw,
+                     RawBuffer& passRaw,
                      std::vector<uint8_t>& filtered);
 
 // Adam7 pass filtering and per-pass/interlaced filter selection.

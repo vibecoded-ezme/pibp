@@ -8,7 +8,7 @@ scaling, and comparison with other encoders are in
 
 The hardware and measurement setup are the same as in
 [`benchmarks.md#setup`](benchmarks.md#setup): an AMD Ryzen 5 5600, tmpfs
-storage, pibp 0.7.1, zlib-ng 2.3.3, libdeflate 1.26, five measured runs with
+storage, pibp 0.7.2, zlib-ng 2.3.3, libdeflate 1.26, five measured runs with
 the best wall time, level 6, `--filter auto`, and `-p 0` (12 logical CPUs)
 unless stated otherwise.  The test images are the 4130x3024 RGB photograph and
 its square crops described in [`benchmarks.md`](benchmarks.md).
@@ -19,14 +19,14 @@ its square crops described in [`benchmarks.md`](benchmarks.md).
 
 | Configuration | Best ms | Median ms | MB/s | Output MB | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| -b 32 | 154.43 | 160.70 | 242.6 | 19.801 | 1.892 |
-| -b 64 | 157.80 | 161.22 | 237.4 | 18.216 | 2.057 |
-| -b 128 | 159.28 | 164.65 | 235.2 | 17.366 | 2.157 |
-| -b 256 | 158.29 | 167.47 | 236.7 | 17.050 | 2.198 |
-| -b 512 | 164.78 | 167.24 | 227.4 | 16.850 | 2.224 |
-| -b 1024 | 164.78 | 175.01 | 227.4 | 16.752 | 2.237 |
-| -b 2048 | 176.32 | 177.21 | 212.5 | 16.731 | 2.239 |
-| -b 4096 | 184.59 | 189.84 | 203.0 | 16.706 | 2.243 |
+| -b 32 | 160.15 | 161.29 | 234.0 | 19.801 | 1.892 |
+| -b 64 | 158.79 | 160.26 | 236.0 | 18.216 | 2.057 |
+| -b 128 | 157.72 | 165.32 | 237.6 | 17.366 | 2.157 |
+| -b 256 | 158.54 | 167.22 | 236.3 | 17.050 | 2.198 |
+| -b 512 | 157.70 | 166.50 | 237.6 | 16.850 | 2.224 |
+| -b 1024 | 170.37 | 177.65 | 219.9 | 16.752 | 2.237 |
+| -b 2048 | 179.12 | 179.37 | 209.2 | 16.731 | 2.239 |
+| -b 4096 | 184.61 | 187.52 | 203.0 | 16.706 | 2.243 |
 
 Speed is nearly flat up to 512 KiB, while ratio still improves with larger
 chunks.  128 KiB is within 3% of the fastest measured time here and produces
@@ -37,18 +37,18 @@ worth using when ratio matters more than throughput.
 
 | Configuration | Best ms | Median ms | MB/s | Output MB | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| -b 32 | 6.70 | 6.75 | 117.4 | 0.331 | 2.377 |
-| -b 64 | 7.06 | 7.17 | 111.5 | 0.321 | 2.453 |
-| -b 128 | 7.67 | 8.08 | 102.6 | 0.314 | 2.502 |
-| -b 256 | 10.86 | 10.89 | 72.4 | 0.311 | 2.527 |
-| -b 512 | 16.63 | 17.20 | 47.3 | 0.310 | 2.533 |
-| -b 1024 | 15.47 | 15.50 | 50.8 | 0.295 | 2.669 |
-| -b 2048 | 14.92 | 15.07 | 52.7 | 0.295 | 2.669 |
-| -b 4096 | 15.01 | 15.34 | 52.4 | 0.295 | 2.669 |
+| -b 32 | 6.50 | 7.06 | 121.0 | 0.331 | 2.377 |
+| -b 64 | 7.71 | 7.98 | 102.0 | 0.321 | 2.453 |
+| -b 128 | 8.40 | 8.81 | 93.6 | 0.314 | 2.502 |
+| -b 256 | 11.02 | 11.43 | 71.4 | 0.311 | 2.527 |
+| -b 512 | 16.23 | 17.21 | 48.4 | 0.310 | 2.533 |
+| -b 1024 | 15.22 | 15.56 | 51.7 | 0.295 | 2.669 |
+| -b 2048 | 15.40 | 15.94 | 51.1 | 0.295 | 2.669 |
+| -b 4096 | 15.17 | 15.28 | 51.8 | 0.295 | 2.669 |
 
 With only 786 KiB of data, a 512 KiB chunk size leaves most workers idle and
-runs at 47.3 MB/s.  128 KiB keeps all cores busy and produces about 1.3% more
-output than 512 KiB (0.314 vs 0.310 MB).  32 KiB is slightly faster at 6.70 ms
+runs at 48.4 MB/s.  128 KiB keeps all cores busy and produces about 1.3% more
+output than 512 KiB (0.314 vs 0.310 MB).  32 KiB is faster at 6.50 ms
 but produces 5.4% more output.  At 1 MiB and larger the image fits in one
 libdeflate stream, which is faster and smaller than the multi-chunk path.
 
@@ -56,16 +56,16 @@ libdeflate stream, which is faster and smaller than the multi-chunk path.
 
 | Configuration | Best ms | Median ms | MB/s | Output MB | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| -b 32 | 19.76 | 21.09 | 159.2 | 1.478 | 2.128 |
-| -b 64 | 22.18 | 22.59 | 141.8 | 1.405 | 2.238 |
-| -b 128 | 20.70 | 20.95 | 151.9 | 1.361 | 2.312 |
-| -b 256 | 20.75 | 21.66 | 151.6 | 1.344 | 2.341 |
-| -b 512 | 22.03 | 23.00 | 142.8 | 1.333 | 2.360 |
-| -b 1024 | 31.75 | 32.91 | 99.1 | 1.326 | 2.372 |
-| -b 2048 | 47.84 | 47.86 | 65.8 | 1.324 | 2.376 |
-| -b 4096 | 52.43 | 53.64 | 60.0 | 1.244 | 2.529 |
+| -b 32 | 21.01 | 21.27 | 149.7 | 1.478 | 2.128 |
+| -b 64 | 20.84 | 21.90 | 150.9 | 1.405 | 2.238 |
+| -b 128 | 20.70 | 21.20 | 152.0 | 1.361 | 2.312 |
+| -b 256 | 19.93 | 20.89 | 157.9 | 1.344 | 2.341 |
+| -b 512 | 22.74 | 23.29 | 138.3 | 1.333 | 2.360 |
+| -b 1024 | 31.45 | 32.62 | 100.0 | 1.326 | 2.372 |
+| -b 2048 | 46.69 | 49.02 | 67.4 | 1.324 | 2.376 |
+| -b 4096 | 52.43 | 53.53 | 60.0 | 1.244 | 2.529 |
 
-128 KiB is 6.0% faster than 512 KiB and 53% faster than 1 MiB, with 2.1% and
+128 KiB is 9.0% faster than 512 KiB while 1 MiB takes 52% longer, with 2.1% and
 2.6% more output respectively.  At 4 MiB the whole image fits in one libdeflate
 stream, which is smaller than any multi-chunk size.
 
@@ -73,14 +73,14 @@ stream, which is smaller than any multi-chunk size.
 
 | Configuration | Best ms | Median ms | MB/s | Output MB | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| -b 32 | 61.77 | 63.58 | 203.7 | 6.931 | 1.815 |
-| -b 64 | 63.97 | 64.23 | 196.7 | 6.572 | 1.914 |
-| -b 128 | 64.57 | 65.59 | 194.9 | 6.411 | 1.963 |
-| -b 256 | 66.07 | 66.72 | 190.4 | 6.318 | 1.992 |
-| -b 512 | 67.41 | 69.52 | 186.7 | 6.283 | 2.003 |
-| -b 1024 | 66.35 | 69.07 | 189.6 | 6.261 | 2.010 |
-| -b 2048 | 76.00 | 77.05 | 165.6 | 6.251 | 2.013 |
-| -b 4096 | 104.80 | 106.73 | 120.1 | 6.246 | 2.015 |
+| -b 32 | 63.39 | 64.03 | 198.5 | 6.931 | 1.815 |
+| -b 64 | 64.59 | 66.65 | 194.8 | 6.572 | 1.914 |
+| -b 128 | 63.76 | 64.77 | 197.3 | 6.411 | 1.963 |
+| -b 256 | 64.25 | 69.95 | 195.9 | 6.318 | 1.992 |
+| -b 512 | 66.61 | 68.89 | 188.9 | 6.283 | 2.003 |
+| -b 1024 | 63.68 | 64.59 | 197.6 | 6.261 | 2.010 |
+| -b 2048 | 75.04 | 79.30 | 167.7 | 6.251 | 2.013 |
+| -b 4096 | 104.26 | 107.38 | 120.7 | 6.246 | 2.015 |
 
 The default is **128 KiB**.  It keeps medium images parallel and is within
 about 1–2% of the 512 KiB output on the 512–2048 crops, at a cost of about 3%
@@ -95,15 +95,15 @@ the chunked path (`-b 64 --cutoff 0`) for square crops.  The chunked path uses
 
 | Image | Raw MB | One-shot ms | Chunked 1T ms | Chunked auto ms | Speedup |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 128x128 | 0.049 | 1.99 | 1.96 | 2.02 | 0.99x |
-| 256x256 | 0.197 | 5.79 | 9.22 | 4.07 | 1.42x |
-| 512x512 | 0.786 | 15.31 | 21.61 | 7.23 | 2.12x |
-| 1024x1024 | 3.146 | 52.06 | 60.93 | 20.03 | 2.60x |
-| 2048x2048 | 12.583 | 188.68 | 205.22 | 60.59 | 3.11x |
+| 128x128 | 0.049 | 1.95 | 2.03 | 2.02 | 0.97x |
+| 256x256 | 0.197 | 5.79 | 9.18 | 4.35 | 1.33x |
+| 512x512 | 0.786 | 15.20 | 21.41 | 6.77 | 2.25x |
+| 1024x1024 | 3.146 | 54.28 | 62.14 | 20.17 | 2.69x |
+| 2048x2048 | 12.583 | 191.81 | 207.41 | 62.39 | 3.07x |
 
 At 128x128 the one-shot and chunked paths are within noise (the chunked auto
-time is slightly slower here).  By 256x256 the chunked auto path is 1.42x
-faster, and the advantage grows to 2.1–3.1x for the larger crops.  The
+time is slightly slower here).  By 256x256 the chunked auto path is 1.33x
+faster, and the advantage grows to 2.2–3.1x for the larger crops.  The
 one-shot libdeflate stream also produces 3.9% to 11.5% smaller output on the
 256–2048 crops, so the default cutoff is a speed choice; it remains **128 KiB**
 of filtered data, matching the default chunk size.
@@ -125,25 +125,25 @@ multi-chunk output so the parallel decoder is used.
 
 | Mode | Wall | CPU | MB/s wall | Output MB | Ratio | Peak RSS MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| default multi-chunk | 16.30 s | 85.06 s | 263.5 | 808.399 | 5.314 | 845.1 |
-| forced single stream | 39.31 s | 60.25 s | 109.3 | 797.358 | 5.388 | 841.7 |
-| `piBP` decode | 13.93 s | 85.61 s | 308.3 | 808.399 | 5.314 | 845.8 |
+| default multi-chunk | 15.63 s | 83.46 s | 274.9 | 808.399 | 5.314 | 847.5 |
+| forced single stream | 38.63 s | 58.15 s | 111.2 | 797.358 | 5.388 | 843.6 |
+| `piBP` decode | 13.01 s | 83.69 s | 330.1 | 808.399 | 5.314 | 845.6 |
 
-The forced single stream is 2.41x slower in wall time than the parallel
-default but uses 29.2% less CPU and produces 1.37% smaller output overall.
+The forced single stream is 2.47x slower in wall time than the parallel
+default but uses 30.3% less CPU and produces 1.37% smaller output overall.
 Per file, single-stream output was smaller on 423 files, identical on 28, and
 larger on 118:
 
 | Raw size | Files | Default ms | Single ms | Single/default | Output vs default |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| <1 MB | 102 | 893 | 1,102 | 1.23x | -0.513% |
-| 1-5 MB | 131 | 2,245 | 4,139 | 1.84x | -0.816% |
-| 5-20 MB | 294 | 7,877 | 19,278 | 2.45x | -1.536% |
-| 20+ MB | 42 | 5,286 | 14,793 | 2.80x | -1.551% |
-| **Total** | **569** | **16,301** | **39,312** | **2.41x** | **-1.366%** |
+| <1 MB | 102 | 789 | 976 | 1.24x | -0.513% |
+| 1-5 MB | 131 | 2,104 | 4,030 | 1.91x | -0.816% |
+| 5-20 MB | 294 | 7,664 | 19,016 | 2.48x | -1.536% |
+| 20+ MB | 42 | 5,072 | 14,605 | 2.88x | -1.551% |
+| **Total** | **569** | **15,630** | **38,627** | **2.47x** | **-1.366%** |
 
-The `piBP` decode path was 14.5% faster end-to-end than encoding the original
-PNG, with about 0.6% more CPU and identical output.  The peak RSS values are set
+The `piBP` decode path was 16.7% faster end-to-end than encoding the original
+PNG, with about 0.3% more CPU and identical output.  The peak RSS values are set
 by a 4K multi-frame APNG whose decoded frames coexist with parallel frame
 decode/encode work buffers.
 
@@ -160,21 +160,21 @@ Measured with `-b 128 -p 0 -l 6`, best of two runs per file:
 
 | Backend | Wall | CPU | MB/s wall | MB/s CPU | Output MB | Ratio | Peak RSS MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| libdeflate | 19.65 s | 120.94 s | 671.7 | 109.1 | 1151.521 | 11.459 | 845.3 |
+| libdeflate | 18.16 s | 115.94 s | 726.6 | 113.8 | 1151.521 | 11.459 | 847.2 |
 
 Parallel frame encoding with per-worker libdeflate compressors reduces the
-13.19 GB of frame work to 19.65 s wall time (6.2 cores average) while leaving
+13.19 GB of frame work to 18.16 s wall time (6.4 cores average) while leaving
 the output size unchanged.  Peak RSS is dominated by the largest animation's
 decoded frames and the concurrent frame-encoding work buffers.  The 100+ MB
 files account for roughly half of the wall time:
 
 | Raw size | Files | Wall s | Output MB |
 | --- | ---: | ---: | ---: |
-| <1 MB | 6 | 0.03 | 0.585 |
-| 1-10 MB | 31 | 0.50 | 24.620 |
-| 10-100 MB | 105 | 9.41 | 640.218 |
-| 100+ MB | 39 | 9.71 | 486.097 |
-| **Total** | **181** | **19.65** | **1151.521** |
+| <1 MB | 6 | 0.02 | 0.585 |
+| 1-10 MB | 31 | 0.48 | 24.620 |
+| 10-100 MB | 105 | 9.16 | 640.218 |
+| 100+ MB | 39 | 8.50 | 486.097 |
+| **Total** | **181** | **18.16** | **1151.521** |
 
 ## Filter search
 
@@ -215,8 +215,8 @@ Compared with always using Sub:
 The search matched the best of the six fixed/heuristic strategies on 352 of the
 569 files.  The remaining differences were usually small; sample-based selection
 is not a global optimum, particularly when an image mixes large flat areas with
-detailed regions.  The auto path was 0.9 ms slower than `--filter sub` per file
-at the median, 2.1 ms at the mean, and 18.9 ms in the worst case.
+detailed regions.  The auto path was 0.8 ms slower than `--filter sub` per file
+at the median, 1.3 ms at the mean, and 14.7 ms in the worst case.
 Images below 64 KiB of filtered data skip the search and use Sub.
 
 ### Opt-in filter strategies
@@ -226,15 +226,15 @@ single run over the 569-file sample produced:
 
 | Strategy | Total output MB | vs auto | Files smaller | Files larger | Time | vs auto |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| auto | 808.399 | — | — | — | 16.3 s | 1.00x |
-| bigrams | 803.656 | -0.587% | 299 | 267 | 19.4 s | 1.19x |
-| bigent | 816.622 | +1.017% | 341 | 227 | 23.4 s | 1.44x |
-| entropy | 828.658 | +2.506% | 326 | 234 | 18.4 s | 1.13x |
-| brute | 801.504 | -0.853% | 342 | 223 | 35.6 s | 2.18x |
+| auto | 808.399 | — | — | — | 15.6 s | 1.00x |
+| bigrams | 803.656 | -0.587% | 299 | 267 | 19.3 s | 1.23x |
+| bigent | 816.622 | +1.017% | 341 | 227 | 23.1 s | 1.48x |
+| entropy | 828.658 | +2.506% | 326 | 234 | 18.2 s | 1.17x |
+| brute | 801.504 | -0.853% | 342 | 223 | 36.2 s | 2.32x |
 
 The "files smaller/larger" counts are over the 569 images; files with identical
 sizes are omitted from those two columns.  `brute` reduces total output the
-most on this sample, by 0.85%, at 2.18x total encoding time.  `bigrams` gives
+most on this sample, by 0.85%, at 2.32x total encoding time.  `bigrams` gives
 a smaller gain at lower cost, while `bigent` and `entropy` are larger than
 `auto` overall (+1.02% and +2.51%).  `auto` remains the default because its
 sample-based search is much cheaper than a full encode per candidate.
@@ -253,15 +253,15 @@ On the same 569-file sample (4.30 GB raw), measured in one run with
 
 | Preset | Filters | Total output MB | vs all 14 | Wall time |
 | --- | --- | ---: | ---: | ---: |
-| `fast` | `0,13` | 797.357 | +0.388% | 35.4 s |
-| `good` | `0,8,9,13` | 794.619 | +0.044% | 82.4 s |
-| `all` | `0-13` | 794.273 | — | 184.8 s |
+| `fast` | `0,13` | 797.357 | +0.388% | 35.2 s |
+| `good` | `0,8,9,13` | 794.619 | +0.044% | 82.1 s |
+| `all` | `0-13` | 794.273 | — | 185.2 s |
 
 `fast` uses only two full encodes; `good` reaches within 0.044% of all fourteen
 strategies with four, saving 2.74 MB over `fast` while taking 47.0 s longer.
 `brute` is part of `good`
 because it is the strongest of the four opt-in strategies on this sample,
-though it costs 2.18x `auto` by itself.
+though it costs 2.32x `auto` by itself.
 
 ## Retained extra selectors
 
@@ -273,10 +273,10 @@ time.
 
 | No. | Strategy | Suite vs oracle | Sample vs oracle | Suite CPU | Sample CPU |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 10 | `runlength` | +0.384% | +3.187% | 2.69 s | 84.55 s |
-| 11 | `conditionalentropy` | +0.444% | +3.651% | 5.37 s | 162.70 s |
-| 12 | `lz77` | +0.301% | +0.860% | 5.23 s | 159.30 s |
-| 13 | `lz77entropy` | +0.024% | +0.753% | 6.50 s | 189.00 s |
+| 10 | `runlength` | +0.384% | +3.187% | 2.68 s | 81.91 s |
+| 11 | `conditionalentropy` | +0.444% | +3.651% | 5.25 s | 159.53 s |
+| 12 | `lz77` | +0.301% | +0.860% | 5.24 s | 157.94 s |
+| 13 | `lz77entropy` | +0.024% | +0.753% | 6.59 s | 187.47 s |
 
 `lz77entropy` is the closest to the oracle on the 13-image suite.  On the
 569-file sample `brute` is slightly closer (+0.674%) than `lz77entropy`
@@ -285,26 +285,27 @@ none replaces `auto` for the default.
 
 ## Allocator
 
-Static musl builds were made with Clang 23.1.7, the system musl sysroot, and a
-static libc++, with and without mimalloc.  Five runs were measured; the table
-shows the best wall time and peak RSS from `wait4`.  The decode row decodes a
+Static musl builds were made with Clang 23.1.7 and an x86_64-linux-musl cross
+sysroot, with and without mimalloc.  Five runs were measured; the table shows
+the best wall time and peak RSS from `wait4`.  The decode row decodes a
 303-chunk `piBP` file (17.37 MB) at 12 threads without re-encoding.
 
 | Workload | musl ms | musl+mimalloc ms | Speedup | musl RSS MiB | mimalloc RSS MiB |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| large auto | 154.4 | 147.2 | 1.05x | 51.0 | 55.3 |
-| medium auto | 50.6 | 49.1 | 1.03x | 21.3 | 27.3 |
-| crop1024 auto | 20.5 | 19.3 | 1.06x | 12.4 | 19.3 |
-| small auto (128x128) | 1.6 | 1.5 | 1.08x | 8.0 | 8.0 |
-| large sub, `-p 1` | 626.5 | 605.4 | 1.03x | 51.1 | 55.3 |
-| decode `piBP`, `-p 12` | 16.00 | 12.84 | 1.25x | 56.5 | 111.2 |
+| large auto | 150.9 | 149.4 | 1.01x | 72.5 | 91.2 |
+| medium auto | 50.9 | 47.4 | 1.07x | 25.1 | 45.2 |
+| crop1024 auto | 20.7 | 19.0 | 1.09x | 13.8 | 19.2 |
+| small auto (128x128) | 1.5 | 1.3 | 1.15x | 13.8 | 13.8 |
+| large sub, `-p 1` | 625.4 | 600.7 | 1.04x | 51.0 | 55.2 |
+| decode `piBP`, `-p 12` | 14.49 | 11.02 | 1.31x | 56.3 | 83.2 |
 
-Mimalloc helps most on parallel decoding (1.25x), the smallest image (1.08x),
-1024x1024 encoding (1.06x), large-image encoding (1.05x), medium-image
-encoding (1.03x), and single-thread Sub compression (1.03x).  It adds about
-4–7 MiB peak RSS on the encoder workloads and 55 MiB on parallel decode.  On glibc the same
-comparison gave 0.91–1.04x (large auto 160.2 to 153.6 ms, decode 12.91 to
-12.79 ms, crop1024 21.0 to 21.6 ms), so the built-in allocator is fine there.
+Mimalloc helps most on parallel decoding (1.31x), the smallest image (1.15x),
+1024x1024 encoding (1.09x), medium-image encoding (1.07x), single-thread Sub
+compression (1.04x), and large-image encoding (1.01x).  It adds up to roughly
+20 MiB peak RSS on the encoder workloads and 27 MiB on parallel decode.  On
+glibc the same comparison gave 0.96–1.13x (large auto 157.4 to 155.3 ms,
+decode 11.39 to 11.02 ms, crop1024 19.8 to 20.3 ms), so the built-in allocator
+is fine there.
 `make musl` enables mimalloc by default; `MUSL_MIMALLOC=0` disables it.
 
 ## Reproducing

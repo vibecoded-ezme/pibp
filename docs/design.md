@@ -166,30 +166,31 @@ APNG frames are interlaced individually with their own Adam7 pass layouts.
 ## Parallel decoding
 
 A normal PNG without `piBP` is decoded in one of two ways.  Small
-non-interlaced, non-animated images whose input file, filtered scanlines, and
-raw raster together fit in an 88 MiB budget, and whose input file is at most
-15/16 of the raw raster, buffer the complete compressed stream and inflate it
-with libdeflate directly into the filtered buffer.  The raster is unfiltered in
-place over that same storage using a horizontal strip wavefront when more than
-one worker is requested (up to eight strips), keeping peak memory for the
-full-image work below the roughly 100 MiB small-image target plus a bounded
-2 MiB staging buffer.  Because in-place row shifting would overlap source rows
-while strips run concurrently, each block of source rows is staged into the
-scratch buffer before it is overwritten.  Stored or weakly compressed inputs,
-larger images, and interlaced input stream through zlib-ng while the chunks are
-read: a block of rows (at most 256 KiB) is inflated, unfiltered against the
-previous output row, and discarded, so neither the compressed stream nor a
-whole-image filtered raster is retained (Adam7 input additionally keeps the
-current pass buffer until that pass is complete).  Large non-interlaced streams
-(at least 8 MiB of filtered data, more than one worker, and rows no wider than
-4 MiB) double-buffer 1 MiB row blocks so the reader inflates the next block
-while a background thread unfilters the previous one with the persistent strip
+non-animated images whose input file, filtered scanlines, and raw raster
+together fit in a 96 MiB budget, and whose input file is at most 15/16 of the
+raw raster, buffer the complete compressed stream and inflate it with
+libdeflate into an uninitialized filtered buffer.  Non-interlaced rasters
+unfilter in place for one worker or less than 4 MiB of raster data, and
+otherwise unfilter into a separate raw buffer with a horizontal strip wavefront
+(up to eight strips); this keeps peak memory near the roughly 100 MiB
+small-image target without staging source rows.  Interlaced rasters unfilter
+bounded Adam7 pass blocks through the same wavefront and scatter them into the
+progressive raster; decoded buffers are pre-faulted before worker writes.
+Stored or weakly compressed inputs, larger images, and APNG default streams
+stream through zlib-ng while the chunks are read: a block of rows (at most
+256 KiB) is inflated, unfiltered against the previous output row, and
+discarded, so neither the compressed stream nor a whole-image filtered raster
+is retained (streaming Adam7 input additionally keeps the current pass buffer
+until that pass is complete).  Large non-interlaced streams (at least 8 MiB of
+filtered data, more than one worker, and rows no wider than 4 MiB)
+double-buffer 2 MiB row blocks so the reader inflates the next block while a
+background thread unfilters the previous one with the persistent strip
 wavefront pool; together with the inflating thread the worker count stays
-within the requested thread count.  Other streams, including interlaced input
-and animated defaults, unfilter each block synchronously.  APNG frames use the
-streaming row decoder for stored, weakly compressed, or interlaced frames, and
-libdeflate in place for non-interlaced frames whose compressed data is at most
-15/16 of the filtered raster.  With valid `piBP` metadata, decoding takes the
+within the requested thread count.  Other streams, including animated defaults,
+unfilter each block synchronously.  APNG frames use the streaming row decoder
+for stored, weakly compressed, or interlaced frames, and libdeflate in place
+for non-interlaced frames whose compressed data is at most 15/16 of the
+filtered raster.  With valid `piBP` metadata, decoding takes the
 chunked path:
 
 1. Validate the metadata against the IDAT boundaries and sizes.
@@ -245,7 +246,9 @@ The decoder removes most of the per-byte overhead:
   time for Sub, Average, and Paeth, and 16 bytes at a time for Up.
 - x86-64-v2 (SSSE3/SSE4.1), selected by CPUID, unrolls two pixels per
   iteration for Sub, Average, and Paeth and uses 16-bit absolute-value and
-  blend operations for Paeth; Up remains 16 bytes.
+  blend operations for Paeth; Up remains 16 bytes.  Sub uses SIMD prefix sums
+  for 1-, 2-, and 4-byte pixels, and the v2 pixel kernels also cover 2-, 6-,
+  and 8-byte pixels (gray+alpha and 16-bit RGB/RGBA).
 - x86-64-v3 (AVX2) is detected with CPUID and `XGETBV` and widens Up to 32
   bytes.  x86-64-v4 (AVX-512F/BW/VL) checks CPUID and `XGETBV` and widens Up to
   64 bytes.  Both reuse the v2 sequential Sub/Average/Paeth kernels because
@@ -253,11 +256,10 @@ The decoder removes most of the per-byte overhead:
 - On little-endian AArch64, separate Advanced SIMD (NEON) kernels handle the
   same 3- and 4-byte Sub, Average, and Paeth pixels and 16-byte Up rows.  ASIMD
   is part of the AArch64 baseline, so no runtime dispatch is needed.
-- The scalar fallback specializes 1-, 2-, 3-, and 4-byte pixels, so palette and
-  16-bit gray/alpha rows vectorize too.  6- and 8-byte pixels keep the
-  runtime-size loop.
+- The scalar fallback specializes 1-, 2-, 3-, 4-, 6-, and 8-byte pixels with
+  compile-time pixel strides and branchless Paeth; it is used by x86-64-v1 for
+  non-3/4-byte formats, other architectures, and `PIBP_FORCE_SCALAR`.
 - Other architectures and big-endian AArch64 use the scalar path.
-
 `PIBP_FORCE_SCALAR` compiles out the hardware paths and uses the scalar
 implementation.  All paths produce identical bytes, so the output does not
 depend on the host CPU.
@@ -275,11 +277,13 @@ Resource caps and the exact validation rules are in
 [technical notes](technical.md#resource-limits).  In normal operation the
 largest allocations are the unfiltered raster (at most 512 MiB), a streaming
 decode row buffer (at most 256 KiB plus one row, or two buffers of at most
-1 MiB plus one row each while the non-interlaced pipeline is active; interlaced
-input also holds one Adam7 pass buffer until the pass is complete), a buffered
-small-image decode whose input file, filtered raster, and raw raster fit an
-88 MiB combined budget plus a 2 MiB in-place staging scratch, and the bounded
-compressed wave buffer for encoding.  Decoded
+2 MiB plus one row each while the non-interlaced pipeline is active; streaming
+interlaced input also holds one Adam7 pass buffer until the pass is complete),
+a buffered PNG decode whose input file, filtered raster, and raw raster fit a
+96 MiB combined budget (with a bounded Adam7 pass block buffer of at most
+about 4 MiB for interlaced input; the overlapping `unfilter_rows_parallel`
+API keeps a 2 MiB staging buffer when callers pass overlapping source and
+destination), and the bounded compressed wave buffer for encoding. Decoded
 APNG frames share the same 512 MiB raw-pixel budget with the default image, and
 a single frame is capped at 256 MiB.  Compressed frame data is capped at
 512 MiB per frame and 512 MiB across the whole animation.  Parallel frame

@@ -1145,30 +1145,90 @@ filter_group_brute(const Image& image,
         group.rows, image.rowBytes, bytes_per_pixel(image), true, filtered);
 }
 
-// Copy one Adam7 pass out of a raster.  The destination is zeroed so
-// sub-byte pixels can be packed with OR.
+template <size_t PixelBytes>
+void
+gather_pixels(const uint8_t* raw,
+              size_t rowBytes,
+              const PassLayout& pass,
+              uint8_t* passRaw)
+{
+    const size_t first = static_cast<size_t>(pass.x0) * PixelBytes;
+    const size_t step = static_cast<size_t>(pass.dx) * PixelBytes;
+    for (uint32_t py = 0; py < pass.height; ++py) {
+        const uint32_t y = pass.y0 + py * pass.dy;
+        const uint8_t* src = raw + static_cast<size_t>(y) * rowBytes + first;
+        uint8_t* dst = passRaw + static_cast<size_t>(py) * pass.rowBytes;
+        for (uint32_t px = 0; px < pass.width; ++px) {
+            std::memcpy(dst, src, PixelBytes);
+            src += step;
+            dst += PixelBytes;
+        }
+    }
+}
+
+// Copy one Adam7 pass out of a raster.  Sub-byte destinations are zeroed so
+// pixels can be packed with OR.
 void
 gather_pass(const uint8_t* raw,
             size_t rowBytes,
             uint8_t bitDepth,
             uint8_t channels,
             const PassLayout& pass,
-            std::vector<uint8_t>& passRaw)
+            RawBuffer& passRaw)
 {
-    passRaw.assign(pass.rowBytes * static_cast<size_t>(pass.height), 0);
-    const size_t pixelBytes =
-        static_cast<size_t>(channels) * bitDepth / 8U;
+    const size_t passBytes = pass.rowBytes * static_cast<size_t>(pass.height);
     if (bitDepth >= 8) {
+        passRaw.resize(passBytes);
+        const size_t pixelBytes =
+            static_cast<size_t>(channels) * bitDepth / 8U;
+        if (pass.dx == 1) {
+            for (uint32_t py = 0; py < pass.height; ++py) {
+                const uint32_t y = pass.y0 + py * pass.dy;
+                std::memcpy(passRaw.data()
+                                + static_cast<size_t>(py) * pass.rowBytes,
+                            raw + static_cast<size_t>(y) * rowBytes,
+                            static_cast<size_t>(pass.width) * pixelBytes);
+            }
+            return;
+        }
+        switch (pixelBytes) {
+            case 1:
+                gather_pixels<1>(raw, rowBytes, pass, passRaw.data());
+                return;
+            case 2:
+                gather_pixels<2>(raw, rowBytes, pass, passRaw.data());
+                return;
+            case 3:
+                gather_pixels<3>(raw, rowBytes, pass, passRaw.data());
+                return;
+            case 4:
+                gather_pixels<4>(raw, rowBytes, pass, passRaw.data());
+                return;
+            case 6:
+                gather_pixels<6>(raw, rowBytes, pass, passRaw.data());
+                return;
+            default:
+                gather_pixels<8>(raw, rowBytes, pass, passRaw.data());
+                return;
+        }
+    }
+
+    passRaw.assign(passBytes, 0);
+    if (pass.dx == 1) {
+        const uint64_t rowBits = static_cast<uint64_t>(pass.width)
+            * channels * bitDepth;
+        const unsigned usedBits = static_cast<unsigned>(rowBits % 8U);
+        const uint8_t mask = usedBits == 0
+            ? static_cast<uint8_t>(0xFFU)
+            : static_cast<uint8_t>(0xFFU << (8U - usedBits));
         for (uint32_t py = 0; py < pass.height; ++py) {
             const uint32_t y = pass.y0 + py * pass.dy;
-            const uint8_t* src = raw + static_cast<size_t>(y) * rowBytes;
             uint8_t* dst = passRaw.data()
                 + static_cast<size_t>(py) * pass.rowBytes;
-            for (uint32_t px = 0; px < pass.width; ++px) {
-                const uint32_t x = pass.x0 + px * pass.dx;
-                std::memcpy(dst + static_cast<size_t>(px) * pixelBytes,
-                            src + static_cast<size_t>(x) * pixelBytes,
-                            pixelBytes);
+            std::memcpy(dst, raw + static_cast<size_t>(y) * rowBytes,
+                        pass.rowBytes);
+            if (usedBits != 0) {
+                dst[pass.rowBytes - 1U] &= mask;
             }
         }
         return;
@@ -1199,7 +1259,7 @@ gather_pass(const uint8_t* raw,
 void
 filter_pass_brute(size_t bpp,
                   const PassLayout& pass,
-                  const std::vector<uint8_t>& passRaw,
+                  const RawBuffer& passRaw,
                   std::vector<uint8_t>& filtered)
 {
     const size_t stride = pass.rowBytes + 1;
@@ -1582,7 +1642,7 @@ filter_one_pass(const uint8_t* raw,
                 size_t bpp,
                 int mode,
                 FilterScratch& scratch,
-                std::vector<uint8_t>& passRaw,
+                RawBuffer& passRaw,
                 std::vector<uint8_t>& filtered)
 {
     gather_pass(raw, rowBytes, bitDepth, channels, pass, passRaw);
@@ -1619,7 +1679,7 @@ filter_raster_interlaced(const uint8_t* raw,
     const size_t bpp = std::max<size_t>(
         1, (static_cast<size_t>(channels) * bitDepth + 7U) / 8U);
     filtered.clear();
-    std::vector<uint8_t> passRaw;
+    RawBuffer passRaw;
     std::vector<uint8_t> passFiltered;
     FilterScratch scratch;
     scratch.prepare(rowBytes + 1);
@@ -1685,7 +1745,7 @@ select_interlaced_modes_raster(const uint8_t* raw,
         1, (static_cast<size_t>(channels) * bitDepth + 7U) / 8U);
     FilterScratch scratch;
     scratch.prepare(rowBytes + 1);
-    std::vector<uint8_t> passRaw;
+    RawBuffer passRaw;
     std::vector<uint8_t> line(rowBytes + 1);
     std::array<std::vector<uint8_t>, CANDIDATES.size()> globalSamples;
     std::vector<uint8_t> mixedSample;

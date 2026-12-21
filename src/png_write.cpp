@@ -350,11 +350,14 @@ pack_palette_rows(const PaletteBuild& build,
                   bool hasTransparent,
                   uint32_t transparentKey,
                   uint8_t bitDepth,
-                  std::vector<uint8_t>& packed)
+                  RawBuffer& packed)
 {
     const size_t packedRowBytes =
         static_cast<size_t>((static_cast<uint64_t>(width) * bitDepth + 7U) / 8U);
-    packed.assign(packedRowBytes * height, 0);
+    packed.resize(packedRowBytes * height);
+    if (bitDepth < 8) {
+        std::memset(packed.data(), 0, packed.size());
+    }
     for (uint32_t y = 0; y < height; ++y) {
         const uint8_t* pixel = raw + static_cast<size_t>(y) * rowBytes;
         uint8_t* row = packed.data() + static_cast<size_t>(y) * packedRowBytes;
@@ -482,7 +485,7 @@ reduce_to_palette_impl(Image& image)
     }
     std::vector<uint8_t> transparency = build_trns(build.entries);
 
-    std::vector<uint8_t> packedRaw;
+    RawBuffer packedRaw;
     pack_palette_rows(build, image.raw.data(), image.rowBytes, image.width,
                       image.height, pixelBytes, hasAlpha, hasTransparent,
                       transparentKey, bitDepth, packedRaw);
@@ -490,7 +493,7 @@ reduce_to_palette_impl(Image& image)
         if (frame.defaultImage) {
             continue;
         }
-        std::vector<uint8_t> packedFrame;
+        RawBuffer packedFrame;
         pack_palette_rows(build, frame.raw.data(),
                           frame_row_bytes(image, frame), frame.width,
                           frame.height, pixelBytes, hasAlpha, hasTransparent,
@@ -1170,7 +1173,7 @@ encode_candidate(const fs::path& path,
             }
             std::vector<uint8_t> compressed;
             size_t used = 0;
-            std::vector<uint8_t> passRaw;
+            RawBuffer passRaw;
             std::vector<uint8_t> passFiltered;
             FilterScratch scratch;
             scratch.prepare(image.rowBytes + 1);

@@ -29,7 +29,7 @@ struct AnimationFrame
     // stay in Image::raw instead of being duplicated here.
     bool defaultImage{ false };
     // Unfiltered frame rectangle, rowBytes * height bytes.
-    std::vector<uint8_t> raw;
+    RawBuffer raw;
 };
 
 struct Image
@@ -54,7 +54,7 @@ struct Image
     // its fcTL appears before IDAT.
     std::vector<AnimationFrame> frames;
     // Unfiltered pixel rows, rowBytes * height bytes.
-    std::vector<uint8_t> raw;
+    RawBuffer raw;
     // Ancillary chunks before the first IDAT and after the last IDAT.
     std::vector<Chunk> before;
     std::vector<Chunk> after;

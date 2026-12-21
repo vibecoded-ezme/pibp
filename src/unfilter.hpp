@@ -19,6 +19,8 @@ namespace pibp
 {
 // Maximum horizontal strips used by the parallel unfilter wavefront.
 constexpr size_t MAX_UNFILTER_STRIPS = 8;
+// Row sets smaller than this decode faster on the serial path.
+constexpr uint64_t UNFILTER_PARALLEL_MIN_BYTES = 4ULL * 1024U * 1024U;
 
 // Unfilter `rows` PNG scanlines from `filtered` (each row prefixed by one
 // filter byte) into `raw`.  `prevRow`, when non-null, is the decoded row

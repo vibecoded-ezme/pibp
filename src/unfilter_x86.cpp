@@ -135,8 +135,11 @@ load4(const void* p)
 __m128i
 load3(const void* p)
 {
-    uint32_t value = 0;
-    std::memcpy(&value, p, 3);
+    uint16_t low = 0;
+    std::memcpy(&low, p, sizeof(low));
+    const uint8_t* bytes = static_cast<const uint8_t*>(p);
+    const uint32_t value = static_cast<uint32_t>(low)
+        | (static_cast<uint32_t>(bytes[2]) << 16U);
     return _mm_cvtsi32_si128(static_cast<int>(value));
 }
 
@@ -167,6 +170,81 @@ store4(void* p, __m128i value)
 {
     const int tmp = _mm_cvtsi128_si32(value);
     std::memcpy(p, &tmp, 4);
+}
+
+template <size_t Bpp>
+__m128i
+load_pixel(const uint8_t* p);
+
+template <>
+inline __m128i
+load_pixel<2>(const uint8_t* p)
+{
+    uint16_t value = 0;
+    std::memcpy(&value, p, sizeof(value));
+    return _mm_cvtsi32_si128(value);
+}
+
+template <>
+inline __m128i
+load_pixel<6>(const uint8_t* p)
+{
+    uint32_t low = 0;
+    uint16_t high = 0;
+    std::memcpy(&low, p, sizeof(low));
+    std::memcpy(&high, p + 4, sizeof(high));
+    const uint64_t value = static_cast<uint64_t>(low)
+        | (static_cast<uint64_t>(high) << 32U);
+    return _mm_cvtsi64_si128(static_cast<long long>(value));
+}
+
+template <>
+inline __m128i
+load_pixel<8>(const uint8_t* p)
+{
+    uint64_t value = 0;
+    std::memcpy(&value, p, sizeof(value));
+    return _mm_cvtsi64_si128(static_cast<long long>(value));
+}
+
+template <size_t Bpp>
+void
+store_pixel(uint8_t* p, __m128i value);
+
+template <>
+inline void
+store_pixel<2>(uint8_t* p, __m128i value)
+{
+    const uint16_t out = static_cast<uint16_t>(_mm_cvtsi128_si32(value));
+    std::memcpy(p, &out, sizeof(out));
+}
+
+template <>
+inline void
+store_pixel<6>(uint8_t* p, __m128i value)
+{
+    const uint64_t out = static_cast<uint64_t>(
+        _mm_cvtsi128_si64(value));
+    const uint32_t low = static_cast<uint32_t>(out);
+    const uint16_t high = static_cast<uint16_t>(out >> 32U);
+    std::memcpy(p, &low, sizeof(low));
+    std::memcpy(p + 4, &high, sizeof(high));
+}
+
+template <>
+inline void
+store_pixel<8>(uint8_t* p, __m128i value)
+{
+    const uint64_t out = static_cast<uint64_t>(
+        _mm_cvtsi128_si64(value));
+    std::memcpy(p, &out, sizeof(out));
+}
+
+template <size_t Bpp>
+inline __m128i
+pixel_seed_n(const uint8_t* p)
+{
+    return p == nullptr ? _mm_setzero_si128() : load_pixel<Bpp>(p);
 }
 
 // x86-64-v1 (SSE2) row kernels.
@@ -409,28 +487,6 @@ sub3_v2(uint8_t* dst, const uint8_t* src, size_t size, __m128i previous)
 
 PIBP_X86_TARGET("ssse3,sse4.1")
 void
-sub4_v2(uint8_t* dst, const uint8_t* src, size_t size, __m128i previous)
-{
-    while (size >= 8) {
-        previous = _mm_add_epi8(load4(src), previous);
-        store4(dst, previous);
-        previous = _mm_add_epi8(load4(src + 4), previous);
-        store4(dst + 4, previous);
-        src += 8;
-        dst += 8;
-        size -= 8;
-    }
-    while (size >= 4) {
-        previous = _mm_add_epi8(load4(src), previous);
-        store4(dst, previous);
-        src += 4;
-        dst += 4;
-        size -= 4;
-    }
-}
-
-PIBP_X86_TARGET("ssse3,sse4.1")
-void
 avg3_v2(uint8_t* dst,
         const uint8_t* src,
         const uint8_t* prev,
@@ -631,6 +687,206 @@ paeth4_v2(uint8_t* dst,
 
 #undef PIBP_PAETH_STEP_V2
 
+// Sequential pixel kernels for 2-, 6-, and 8-byte pixels (16-bit
+// gray/RGB/RGBA and 8-bit gray+alpha).  The dependency chain runs across
+// pixels, so each pixel is handled in parallel 16-bit lanes.
+template <size_t Bpp>
+PIBP_X86_TARGET("ssse3,sse4.1")
+void
+subN_v2(uint8_t* dst, const uint8_t* src, size_t size, __m128i previous)
+{
+    while (size >= 2U * Bpp) {
+        previous = _mm_add_epi8(load_pixel<Bpp>(src), previous);
+        store_pixel<Bpp>(dst, previous);
+        previous = _mm_add_epi8(load_pixel<Bpp>(src + Bpp), previous);
+        store_pixel<Bpp>(dst + Bpp, previous);
+        src += 2U * Bpp;
+        dst += 2U * Bpp;
+        size -= 2U * Bpp;
+    }
+    while (size >= Bpp) {
+        previous = _mm_add_epi8(load_pixel<Bpp>(src), previous);
+        store_pixel<Bpp>(dst, previous);
+        src += Bpp;
+        dst += Bpp;
+        size -= Bpp;
+    }
+}
+
+template <size_t Bpp>
+PIBP_X86_TARGET("ssse3,sse4.1")
+void
+subPrefix_v2(uint8_t* dst,
+             const uint8_t* src,
+             size_t size,
+             const uint8_t* left)
+{
+    size_t x = 0;
+    if constexpr (Bpp == 1) {
+        __m128i seed = _mm_setzero_si128();
+        if (left != nullptr) {
+            seed = _mm_cvtsi32_si128(left[0]);
+        }
+        __m128i carry = _mm_shuffle_epi8(seed, _mm_setzero_si128());
+        const __m128i lastMask = _mm_set1_epi8(15);
+        for (; x + 16U <= size; x += 16U) {
+            __m128i value = _mm_loadu_si128(
+                reinterpret_cast<const __m128i*>(src + x));
+            value = _mm_add_epi8(value, _mm_slli_si128(value, 1));
+            value = _mm_add_epi8(value, _mm_slli_si128(value, 2));
+            value = _mm_add_epi8(value, _mm_slli_si128(value, 4));
+            value = _mm_add_epi8(value, _mm_slli_si128(value, 8));
+            value = _mm_add_epi8(value, carry);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + x), value);
+            carry = _mm_shuffle_epi8(value, lastMask);
+        }
+    } else if constexpr (Bpp == 2) {
+        __m128i seed = _mm_setzero_si128();
+        if (left != nullptr) {
+            seed = load_pixel<2>(left);
+        }
+        const __m128i carryMask = _mm_setr_epi8(
+            0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1);
+        __m128i carry = _mm_shuffle_epi8(seed, carryMask);
+        const __m128i lastMask = _mm_setr_epi8(
+            14, 15, 14, 15, 14, 15, 14, 15,
+            14, 15, 14, 15, 14, 15, 14, 15);
+        for (; x + 16U <= size; x += 16U) {
+            __m128i value = _mm_loadu_si128(
+                reinterpret_cast<const __m128i*>(src + x));
+            value = _mm_add_epi8(value, _mm_slli_si128(value, 2));
+            value = _mm_add_epi8(value, _mm_slli_si128(value, 4));
+            value = _mm_add_epi8(value, _mm_slli_si128(value, 8));
+            value = _mm_add_epi8(value, carry);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + x), value);
+            carry = _mm_shuffle_epi8(value, lastMask);
+        }
+    } else {
+        __m128i seed = _mm_setzero_si128();
+        if (left != nullptr) {
+            seed = load4(left);
+        }
+        const __m128i carryMask = _mm_setr_epi8(
+            0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3);
+        __m128i carry = _mm_shuffle_epi8(seed, carryMask);
+        const __m128i lastMask = _mm_setr_epi8(
+            12, 13, 14, 15, 12, 13, 14, 15,
+            12, 13, 14, 15, 12, 13, 14, 15);
+        for (; x + 16U <= size; x += 16U) {
+            __m128i value = _mm_loadu_si128(
+                reinterpret_cast<const __m128i*>(src + x));
+            value = _mm_add_epi8(value, _mm_slli_si128(value, 4));
+            value = _mm_add_epi8(value, _mm_slli_si128(value, 8));
+            value = _mm_add_epi8(value, carry);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + x), value);
+            carry = _mm_shuffle_epi8(value, lastMask);
+        }
+    }
+    for (; x < size; ++x) {
+        const uint8_t a = x >= Bpp ? dst[x - Bpp]
+            : (left != nullptr ? left[x] : 0);
+        dst[x] = static_cast<uint8_t>(src[x] + a);
+    }
+}
+
+template <size_t Bpp>
+PIBP_X86_TARGET("ssse3,sse4.1")
+void
+avgN_v2(uint8_t* dst,
+        const uint8_t* src,
+        const uint8_t* prev,
+        size_t size,
+        __m128i previous)
+{
+    const __m128i one = _mm_set1_epi8(1);
+    const auto step = [&](const uint8_t* srcPixel, const uint8_t* prevPixel) {
+        const __m128i up = load_pixel<Bpp>(prevPixel);
+        const __m128i left = previous;
+        const __m128i row = load_pixel<Bpp>(srcPixel);
+        __m128i value = _mm_avg_epu8(left, up);
+        value = _mm_sub_epi8(
+            value, _mm_and_si128(_mm_xor_si128(left, up), one));
+        previous = _mm_add_epi8(row, value);
+        return previous;
+    };
+    while (size >= 2U * Bpp) {
+        store_pixel<Bpp>(dst, step(src, prev));
+        store_pixel<Bpp>(dst + Bpp, step(src + Bpp, prev + Bpp));
+        src += 2U * Bpp;
+        dst += 2U * Bpp;
+        prev += 2U * Bpp;
+        size -= 2U * Bpp;
+    }
+    while (size >= Bpp) {
+        store_pixel<Bpp>(dst, step(src, prev));
+        src += Bpp;
+        dst += Bpp;
+        prev += Bpp;
+        size -= Bpp;
+    }
+}
+
+#define PIBP_PAETH_PIXEL_STEP_V2(NEXT_UP, NEXT_ROW)                          \
+    do {                                                                      \
+        upLeft = up;                                                          \
+        up = _mm_unpacklo_epi8((NEXT_UP), zero);                              \
+        left = row;                                                           \
+        row = _mm_unpacklo_epi8((NEXT_ROW), zero);                            \
+        const __m128i pa = _mm_sub_epi16(up, upLeft);                         \
+        const __m128i pb = _mm_sub_epi16(left, upLeft);                       \
+        const __m128i pc = _mm_add_epi16(pa, pb);                             \
+        const __m128i absA = _mm_abs_epi16(pa);                               \
+        const __m128i absB = _mm_abs_epi16(pb);                               \
+        const __m128i absC = _mm_abs_epi16(pc);                               \
+        const __m128i smallest =                                              \
+            _mm_min_epi16(absC, _mm_min_epi16(absA, absB));                   \
+        const __m128i nearB = _mm_blendv_epi8(                                \
+            upLeft, up, _mm_cmpeq_epi16(smallest, absB));                     \
+        const __m128i nearest = _mm_blendv_epi8(                              \
+            nearB, left, _mm_cmpeq_epi16(smallest, absA));                    \
+        row = _mm_add_epi8(row, nearest);                                     \
+    } while (false)
+
+template <size_t Bpp>
+PIBP_X86_TARGET("ssse3,sse4.1")
+void
+paethN_v2(uint8_t* dst,
+          const uint8_t* src,
+          const uint8_t* prev,
+          size_t size,
+          __m128i upSeed,
+          __m128i rowSeed)
+{
+    const __m128i zero = _mm_setzero_si128();
+    __m128i up = _mm_unpacklo_epi8(upSeed, zero);
+    __m128i row = _mm_unpacklo_epi8(rowSeed, zero);
+    __m128i upLeft = up;
+    __m128i left = row;
+    while (size >= 2U * Bpp) {
+        PIBP_PAETH_PIXEL_STEP_V2(load_pixel<Bpp>(prev),
+                                 load_pixel<Bpp>(src));
+        store_pixel<Bpp>(dst, _mm_packus_epi16(row, row));
+        PIBP_PAETH_PIXEL_STEP_V2(load_pixel<Bpp>(prev + Bpp),
+                                 load_pixel<Bpp>(src + Bpp));
+        store_pixel<Bpp>(dst + Bpp, _mm_packus_epi16(row, row));
+        src += 2U * Bpp;
+        dst += 2U * Bpp;
+        prev += 2U * Bpp;
+        size -= 2U * Bpp;
+    }
+    while (size >= Bpp) {
+        PIBP_PAETH_PIXEL_STEP_V2(load_pixel<Bpp>(prev),
+                                 load_pixel<Bpp>(src));
+        store_pixel<Bpp>(dst, _mm_packus_epi16(row, row));
+        src += Bpp;
+        dst += Bpp;
+        prev += Bpp;
+        size -= Bpp;
+    }
+}
+
+#undef PIBP_PAETH_PIXEL_STEP_V2
+
 // x86-64-v3 (AVX2) and v4 (AVX-512BW/VL) widen Up to 32 and 64 bytes.
 // Sub, Average, and Paeth keep the v2 sequential pixel kernels because their
 // per-pixel dependency chains do not benefit from wider vectors.
@@ -702,69 +958,105 @@ unfilter_row_level(uint8_t filter,
         }
         return;
     }
-    // The pixel kernels use fixed-width 3- and 4-byte loads/stores.  Valid
-    // PNG rows and strips are whole pixels; otherwise fall back to scalar.
+    // The baseline v1 kernels cover 3- and 4-byte pixels.  On x86-64-v2+
+    // the 2-, 6-, and 8-byte formats also use 16-bit-lane pixel kernels.
     const bool pixelSimd = (bpp == 3 && size % 3U == 0)
-        || (bpp == 4 && size % 4U == 0);
+        || (bpp == 4 && size % 4U == 0)
+        || (level != SimdLevel::V1
+            && (bpp == 2 || bpp == 6 || bpp == 8)
+            && size % bpp == 0)
+        || (level != SimdLevel::V1 && bpp == 1
+            && (filter == 1 || (filter == 4 && prev == nullptr)));
     if (!pixelSimd) {
         unfilter_row_strip_scalar(filter, src, prev, dst, size, bpp, left,
                                   upLeft);
         return;
     }
     if (filter == 1) {
-        const __m128i seed = pixel_seed(left, bpp);
         if (level != SimdLevel::V1) {
-            if (bpp == 3) {
-                sub3_v2(dst, src, size, seed);
+            if (bpp == 1) {
+                subPrefix_v2<1>(dst, src, size, left);
+            } else if (bpp == 2) {
+                subPrefix_v2<2>(dst, src, size, left);
+            } else if (bpp == 3) {
+                sub3_v2(dst, src, size, pixel_seed(left, 3));
+            } else if (bpp == 4) {
+                subPrefix_v2<4>(dst, src, size, left);
+            } else if (bpp == 6) {
+                subN_v2<6>(dst, src, size, pixel_seed_n<6>(left));
             } else {
-                sub4_v2(dst, src, size, seed);
+                subN_v2<8>(dst, src, size, pixel_seed_n<8>(left));
             }
         } else if (bpp == 3) {
-            sub3_v1(dst, src, size, seed);
+            sub3_v1(dst, src, size, pixel_seed(left, 3));
         } else {
-            sub4_v1(dst, src, size, seed);
+            sub4_v1(dst, src, size, pixel_seed(left, 4));
         }
     } else if (filter == 3 && prev != nullptr) {
-        const __m128i seed = pixel_seed(left, bpp);
         if (level != SimdLevel::V1) {
             if (bpp == 3) {
-                avg3_v2(dst, src, prev, size, seed);
+                avg3_v2(dst, src, prev, size, pixel_seed(left, 3));
+            } else if (bpp == 4) {
+                avg4_v2(dst, src, prev, size, pixel_seed(left, 4));
+            } else if (bpp == 2) {
+                avgN_v2<2>(dst, src, prev, size, pixel_seed_n<2>(left));
+            } else if (bpp == 6) {
+                avgN_v2<6>(dst, src, prev, size, pixel_seed_n<6>(left));
             } else {
-                avg4_v2(dst, src, prev, size, seed);
+                avgN_v2<8>(dst, src, prev, size, pixel_seed_n<8>(left));
             }
         } else if (bpp == 3) {
-            avg3_v1(dst, src, prev, size, seed);
+            avg3_v1(dst, src, prev, size, pixel_seed(left, 3));
         } else {
-            avg4_v1(dst, src, prev, size, seed);
+            avg4_v1(dst, src, prev, size, pixel_seed(left, 4));
         }
     } else if (filter == 4) {
         if (prev == nullptr) {
-            const __m128i seed = pixel_seed(left, bpp);
             if (level != SimdLevel::V1) {
-                if (bpp == 3) {
-                    sub3_v2(dst, src, size, seed);
+                if (bpp == 1) {
+                    subPrefix_v2<1>(dst, src, size, left);
+                } else if (bpp == 2) {
+                    subPrefix_v2<2>(dst, src, size, left);
+                } else if (bpp == 3) {
+                    sub3_v2(dst, src, size, pixel_seed(left, 3));
+                } else if (bpp == 4) {
+                    subPrefix_v2<4>(dst, src, size, left);
+                } else if (bpp == 6) {
+                    subN_v2<6>(dst, src, size, pixel_seed_n<6>(left));
                 } else {
-                    sub4_v2(dst, src, size, seed);
+                    subN_v2<8>(dst, src, size, pixel_seed_n<8>(left));
                 }
             } else if (bpp == 3) {
-                sub3_v1(dst, src, size, seed);
+                sub3_v1(dst, src, size, pixel_seed(left, 3));
             } else {
-                sub4_v1(dst, src, size, seed);
+                sub4_v1(dst, src, size, pixel_seed(left, 4));
             }
+        } else if (level != SimdLevel::V1) {
+            if (bpp == 3) {
+                paeth3_v2(dst, src, prev, size, pixel_seed(upLeft, 3),
+                          pixel_seed(left, 3));
+            } else if (bpp == 4) {
+                paeth4_v2(dst, src, prev, size, pixel_seed(upLeft, 4),
+                          pixel_seed(left, 4));
+            } else if (bpp == 2) {
+                paethN_v2<2>(dst, src, prev, size,
+                             pixel_seed_n<2>(upLeft),
+                             pixel_seed_n<2>(left));
+            } else if (bpp == 6) {
+                paethN_v2<6>(dst, src, prev, size,
+                             pixel_seed_n<6>(upLeft),
+                             pixel_seed_n<6>(left));
+            } else {
+                paethN_v2<8>(dst, src, prev, size,
+                             pixel_seed_n<8>(upLeft),
+                             pixel_seed_n<8>(left));
+            }
+        } else if (bpp == 3) {
+            paeth3_v1(dst, src, prev, size, pixel_seed(upLeft, 3),
+                      pixel_seed(left, 3));
         } else {
-            const __m128i rowSeed = pixel_seed(left, bpp);
-            const __m128i upSeed = pixel_seed(upLeft, bpp);
-            if (level != SimdLevel::V1) {
-                if (bpp == 3) {
-                    paeth3_v2(dst, src, prev, size, upSeed, rowSeed);
-                } else {
-                    paeth4_v2(dst, src, prev, size, upSeed, rowSeed);
-                }
-            } else if (bpp == 3) {
-                paeth3_v1(dst, src, prev, size, upSeed, rowSeed);
-            } else {
-                paeth4_v1(dst, src, prev, size, upSeed, rowSeed);
-            }
+            paeth4_v1(dst, src, prev, size, pixel_seed(upLeft, 4),
+                      pixel_seed(left, 4));
         }
     } else {
         // Invalid filter, or Average on the first row without a previous
