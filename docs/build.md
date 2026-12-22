@@ -175,11 +175,11 @@ by `--interlace` single-stream encoding, and by PNG decode when the small-image
 buffered path is not selected (larger or weakly compressed images and APNG
 default streams).  Parallel `piBP` decompression is provided
 by the bundled `include/pidb.h` engine.  On the 569-file sample (4.30 GB raw; all 569
-files encoded; measured with pibp 0.7.2), the parallel default encoded in
-15.6 s wall time and produced 808.399 MB.  Forcing a single stream with
-`--cutoff 131072` took 38.6 s wall time with 30% less CPU and produced
+files encoded; measured with pibp 0.7.3), the parallel default encoded in
+15.8 s wall time and produced 808.399 MB.  Forcing a single stream with
+`--cutoff 131072` took 38.7 s wall time with 30% less CPU and produced
 797.358 MB, 1.37% smaller.  Across 181 valid APNG files (13.19 GB raw with
-frames), encoding took 18.2 s and produced 1151.521 MB at 726.6 MB/s wall.
+frames), encoding took 18.4 s and produced 1151.521 MB at 715.1 MB/s wall.
 Details and per-size results are in
 [developer benchmarks](benchmarks-dev.md#compression-backends).
 

@@ -407,8 +407,8 @@ paeth4_v1(uint8_t* dst,
     const __m128i zero = _mm_setzero_si128();
     __m128i up = _mm_unpacklo_epi8(upSeed, zero);
     __m128i row = _mm_unpacklo_epi8(rowSeed, zero);
-    __m128i upLeft = up;
-    __m128i left = row;
+    __m128i upLeft;
+    __m128i left;
     size += 4;
     while (size > 4) {
         upLeft = up;
@@ -625,8 +625,8 @@ paeth3_v2(uint8_t* dst,
     const __m128i zero = _mm_setzero_si128();
     __m128i up = _mm_unpacklo_epi8(upSeed, zero);
     __m128i row = _mm_unpacklo_epi8(rowSeed, zero);
-    __m128i upLeft = up;
-    __m128i left = row;
+    __m128i upLeft;
+    __m128i left;
     while (size >= 8) {
         PIBP_PAETH_STEP_V2(load4(prev), load4(src));
         store3(dst, _mm_packus_epi16(row, row));
@@ -663,8 +663,8 @@ paeth4_v2(uint8_t* dst,
     const __m128i zero = _mm_setzero_si128();
     __m128i up = _mm_unpacklo_epi8(upSeed, zero);
     __m128i row = _mm_unpacklo_epi8(rowSeed, zero);
-    __m128i upLeft = up;
-    __m128i left = row;
+    __m128i upLeft;
+    __m128i left;
     while (size >= 8) {
         PIBP_PAETH_STEP_V2(load4(prev), load4(src));
         store4(dst, _mm_packus_epi16(row, row));

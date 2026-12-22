@@ -173,7 +173,7 @@ not committed.  `include/pidb.h` is bundled in the source tree for parallel
 - [Technical notes](docs/technical.md): `piBP` wire format, IDAT/zlib layout,
   validation rules, resource limits, and I/O safety.
 - [Benchmarks](docs/benchmarks.md): throughput, ratio, thread scaling, and
-  comparison with zlib, zlib-ng, and libdeflate.
+  comparison with zlib, zlib-ng, libdeflate, and other PNG libraries.
 - [Developer benchmarks](docs/benchmarks-dev.md): chunk size, cutoff, filter
   search, allocator, and the measurements behind the defaults.
 - [Experimental filters](docs/experimental-filters.md): additional selectors,

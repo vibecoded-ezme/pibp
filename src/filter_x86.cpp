@@ -277,9 +277,10 @@ min_sum_v1(const uint8_t* row,
             const uint32_t sub = absolute_byte(value);
             costs[0] += sub;
             costs[1] += sub;
-            costs[2] += absolute_byte(value - up);
+            const uint32_t upSub = absolute_byte(value - up);
+            costs[2] += upSub;
             costs[3] += absolute_byte(value - (up / 2U));
-            costs[4] += absolute_byte(value - up);
+            costs[4] += upSub;
         }
         const __m128i ones = _mm_set1_epi8(1);
         __m128i acc0 = zero;
@@ -460,9 +461,10 @@ min_sum_v2(const uint8_t* row,
             const uint32_t sub = absolute_byte(value);
             costs[0] += sub;
             costs[1] += sub;
-            costs[2] += absolute_byte(value - up);
+            const uint32_t upSub = absolute_byte(value - up);
+            costs[2] += upSub;
             costs[3] += absolute_byte(value - (up / 2U));
-            costs[4] += absolute_byte(value - up);
+            costs[4] += upSub;
         }
         const __m128i ones = _mm_set1_epi8(1);
         __m128i acc0 = zero;
@@ -652,9 +654,10 @@ min_sum_avx2(const uint8_t* row,
             const uint32_t sub = absolute_byte(value);
             costs[0] += sub;
             costs[1] += sub;
-            costs[2] += absolute_byte(value - up);
+            const uint32_t upSub = absolute_byte(value - up);
+            costs[2] += upSub;
             costs[3] += absolute_byte(value - (up / 2U));
-            costs[4] += absolute_byte(value - up);
+            costs[4] += upSub;
         }
         const __m256i ones = _mm256_set1_epi8(1);
         __m256i acc0 = zero;
@@ -837,9 +840,10 @@ min_sum_avx512(const uint8_t* row,
             const uint32_t sub = absolute_byte(value);
             costs[0] += sub;
             costs[1] += sub;
-            costs[2] += absolute_byte(value - up);
+            const uint32_t upSub = absolute_byte(value - up);
+            costs[2] += upSub;
             costs[3] += absolute_byte(value - (up / 2U));
-            costs[4] += absolute_byte(value - up);
+            costs[4] += upSub;
         }
         const __m512i ones = _mm512_set1_epi8(1);
         __m512i acc0 = zero;

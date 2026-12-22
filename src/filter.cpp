@@ -1107,18 +1107,19 @@ filter_rows_brute(const uint8_t* raw,
             const uint8_t* previous = r == 0 ? nullptr : row - rowBytes;
             const uint8_t maxFilter = (r == 0 && boundaryStart) ? 1 : 4;
             size_t bestSize = std::numeric_limits<size_t>::max();
+            // Include a few previously chosen lines so DEFLATE can see the
+            // same context it will see in the final stream.  Build the shared
+            // prefix once; each candidate only appends its own line.
+            const size_t tail = std::min(chosen.size(), contextLimit);
+            context.resize(tail + stride);
+            if (tail != 0) {
+                std::memcpy(context.data(),
+                            chosen.data() + chosen.size() - tail, tail);
+            }
             for (uint8_t filter = 0; filter <= maxFilter; ++filter) {
                 apply_filter(line.data(), filter, row, previous,
                              rowBytes, bpp);
-                // Include a few previously chosen lines so DEFLATE can see
-                // the same context it will see in the final stream.
-                const size_t tail = std::min(chosen.size(), contextLimit);
-                context.clear();
-                context.insert(
-                    context.end(),
-                    chosen.end() - static_cast<std::ptrdiff_t>(tail),
-                    chosen.end());
-                context.insert(context.end(), line.begin(), line.end());
+                std::memcpy(context.data() + tail, line.data(), stride);
                 compress_filtered_segment(zs, context, true, compressed);
                 if (compressed.size() < bestSize) {
                     bestSize = compressed.size();
@@ -1138,11 +1139,12 @@ filter_rows_brute(const uint8_t* raw,
 void
 filter_group_brute(const Image& image,
                    const RowGroup& group,
+                   size_t bpp,
                    std::vector<uint8_t>& filtered)
 {
     filter_rows_brute(
         image.raw.data() + static_cast<size_t>(group.startRow) * image.rowBytes,
-        group.rows, image.rowBytes, bytes_per_pixel(image), true, filtered);
+        group.rows, image.rowBytes, bpp, true, filtered);
 }
 
 template <size_t PixelBytes>
@@ -1283,18 +1285,17 @@ filter_pass_brute(size_t bpp,
                 + static_cast<size_t>(py) * pass.rowBytes;
             const uint8_t* previous = py == 0 ? nullptr : row - pass.rowBytes;
             size_t bestSize = std::numeric_limits<size_t>::max();
+            const size_t written = static_cast<size_t>(py) * stride;
+            const size_t tail = std::min(written, contextLimit);
+            context.resize(tail + stride);
+            if (tail != 0) {
+                std::memcpy(context.data(),
+                            filtered.data() + base + written - tail, tail);
+            }
             for (uint8_t filter = 0; filter <= 4; ++filter) {
                 apply_filter(line.data(), filter, row, previous,
                              pass.rowBytes, bpp);
-                const size_t written = static_cast<size_t>(py) * stride;
-                const size_t tail = std::min(written, contextLimit);
-                context.clear();
-                context.insert(context.end(),
-                               filtered.begin() + static_cast<std::ptrdiff_t>(
-                                   base + written - tail),
-                               filtered.begin() + static_cast<std::ptrdiff_t>(
-                                   base + written));
-                context.insert(context.end(), line.begin(), line.end());
+                std::memcpy(context.data() + tail, line.data(), stride);
                 compress_filtered_segment(zs, context, true, compressed);
                 if (compressed.size() < bestSize) {
                     bestSize = compressed.size();
@@ -1503,6 +1504,21 @@ select_filter(const Image& image,
     } else if (total > 16ULL * 1024U * 1024U) {
         sampleLevel = std::min(sampleLevel, 5);
     }
+    struct SampleRow
+    {
+        const uint8_t* row{ nullptr };
+        const uint8_t* previous{ nullptr };
+        bool boundary{ false };
+    };
+    std::vector<SampleRow> sampleRows;
+    sampleRows.reserve(rows.size());
+    for (uint32_t y : rows) {
+        const uint8_t* row = image.raw.data()
+            + static_cast<size_t>(y) * image.rowBytes;
+        sampleRows.push_back(SampleRow{
+            row, y == 0 ? nullptr : row - image.rowBytes,
+            std::binary_search(starts.begin(), starts.end(), y) });
+    }
     std::vector<size_t> sizes(CANDIDATES.size(),
                               std::numeric_limits<size_t>::max());
 
@@ -1510,18 +1526,13 @@ select_filter(const Image& image,
         const int candidate = CANDIDATES[candidateIndex];
         try {
             std::vector<uint8_t> filtered(rows.size() * stride);
-            for (size_t i = 0; i < rows.size(); ++i) {
-                const uint32_t y = rows[i];
-                const uint8_t* row = image.raw.data()
-                    + static_cast<size_t>(y) * image.rowBytes;
-                const uint8_t* previous = y == 0 ? nullptr : row - image.rowBytes;
-                const bool boundary = std::binary_search(
-                    starts.begin(), starts.end(), y);
+            for (size_t i = 0; i < sampleRows.size(); ++i) {
+                const SampleRow& sample = sampleRows[i];
                 const uint8_t filter = choose_filter(
-                    row, previous, image.rowBytes, bpp, candidate, boundary,
-                    nullptr);
-                apply_filter(filtered.data() + i * stride, filter, row,
-                             previous, image.rowBytes, bpp);
+                    sample.row, sample.previous, image.rowBytes, bpp,
+                    candidate, sample.boundary, nullptr);
+                apply_filter(filtered.data() + i * stride, filter,
+                             sample.row, sample.previous, image.rowBytes, bpp);
             }
             sizes[candidateIndex] = compressed_size(filtered, sampleLevel);
         } catch (const std::bad_alloc&) {
@@ -1717,11 +1728,15 @@ select_interlaced_modes_raster(const uint8_t* raw,
     constexpr size_t SAMPLE_MIN = 64ULL * 1024U;
 
     size_t total = 0;
-    for (const PassLayout& pass : passes) {
+    std::array<size_t, 7> passFilteredBytes{};
+    for (size_t i = 0; i < passes.size(); ++i) {
+        const PassLayout& pass = passes[i];
         if (pass.width == 0 || pass.height == 0) {
             continue;
         }
-        total += static_cast<size_t>(pass.height) * (pass.rowBytes + 1);
+        passFilteredBytes[i] = static_cast<size_t>(pass.height)
+            * (pass.rowBytes + 1);
+        total += passFilteredBytes[i];
     }
 
     int sampleLevel = std::min(level, 6);
@@ -1757,7 +1772,7 @@ select_interlaced_modes_raster(const uint8_t* raw,
         }
         gather_pass(raw, rowBytes, bitDepth, channels, pass, passRaw);
         const size_t stride = pass.rowBytes + 1;
-        const size_t passBytes = static_cast<size_t>(pass.height) * stride;
+        const size_t passBytes = passFilteredBytes[passIndex];
         const size_t budget = passBytes < SAMPLE_MIN
             ? passBytes
             : std::min<size_t>(SAMPLE_MAX,
@@ -1899,7 +1914,7 @@ filter_group(const Image& image,
         // Reusing several full rows as compression context is not worthwhile
         // for extremely wide images and would need a large scratch buffer.
         if (stride <= 16ULL * 1024U * 1024U) {
-            filter_group_brute(image, group, filtered);
+            filter_group_brute(image, group, bpp, filtered);
             return;
         }
         filterMode = FILTER_MIN_SUM;

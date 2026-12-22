@@ -413,14 +413,16 @@ reduce_to_palette_impl(Image& image)
         || image.raw.size() != rowBytes * image.height) {
         return false;
     }
-    for (const AnimationFrame& frame : image.frames) {
+    std::vector<size_t> frameRowBytes(image.frames.size(), 0);
+    for (size_t i = 0; i < image.frames.size(); ++i) {
+        const AnimationFrame& frame = image.frames[i];
         if (frame.defaultImage) {
             continue;
         }
-        const uint64_t frameBytes =
-            static_cast<uint64_t>(frame.width) * pixelBytes;
-        if (frame_row_bytes(image, frame) != frameBytes
-            || frame.raw.size() != frameBytes * frame.height) {
+        const size_t frameBytes = static_cast<size_t>(frame.width) * pixelBytes;
+        frameRowBytes[i] = frameBytes;
+        if (frame.raw.size() != static_cast<uint64_t>(frameBytes)
+                * frame.height) {
             return false;
         }
     }
@@ -455,14 +457,14 @@ reduce_to_palette_impl(Image& image)
                              hasTransparent, transparentKey)) {
         return false;
     }
-    for (const AnimationFrame& frame : image.frames) {
+    for (size_t i = 0; i < image.frames.size(); ++i) {
+        const AnimationFrame& frame = image.frames[i];
         if (frame.defaultImage) {
             continue;
         }
-        if (!scan_palette_colors(build, frame.raw.data(),
-                                 frame_row_bytes(image, frame), frame.width,
-                                 frame.height, pixelBytes, hasAlpha,
-                                 hasTransparent, transparentKey)) {
+        if (!scan_palette_colors(build, frame.raw.data(), frameRowBytes[i],
+                                 frame.width, frame.height, pixelBytes,
+                                 hasAlpha, hasTransparent, transparentKey)) {
             return false;
         }
     }
@@ -489,15 +491,16 @@ reduce_to_palette_impl(Image& image)
     pack_palette_rows(build, image.raw.data(), image.rowBytes, image.width,
                       image.height, pixelBytes, hasAlpha, hasTransparent,
                       transparentKey, bitDepth, packedRaw);
-    for (AnimationFrame& frame : image.frames) {
+    for (size_t i = 0; i < image.frames.size(); ++i) {
+        AnimationFrame& frame = image.frames[i];
         if (frame.defaultImage) {
             continue;
         }
         RawBuffer packedFrame;
-        pack_palette_rows(build, frame.raw.data(),
-                          frame_row_bytes(image, frame), frame.width,
-                          frame.height, pixelBytes, hasAlpha, hasTransparent,
-                          transparentKey, bitDepth, packedFrame);
+        pack_palette_rows(build, frame.raw.data(), frameRowBytes[i],
+                          frame.width, frame.height, pixelBytes, hasAlpha,
+                          hasTransparent, transparentKey, bitDepth,
+                          packedFrame);
         frame.raw = std::move(packedFrame);
     }
 
@@ -589,7 +592,7 @@ reduce_to_palette_impl(Image& image)
 void
 build_fdat(RawCompressor& compressor,
            const std::vector<uint8_t>& filtered,
-           int level,
+           uint8_t zlibHeaderByte,
            std::vector<uint8_t>& stream)
 {
     const uint32_t adler =
@@ -600,7 +603,7 @@ build_fdat(RawCompressor& compressor,
     // into the final buffer.
     stream.clear();
     stream.push_back(0x78);
-    stream.push_back(zlib_header(level));
+    stream.push_back(zlibHeaderByte);
     compressor.compress(filtered.data(), filtered.size(), stream);
     uint8_t trailer[4];
     store_be32(trailer, adler);
@@ -610,10 +613,10 @@ build_fdat(RawCompressor& compressor,
 void
 write_fdat(FILE* out, const std::vector<uint8_t>& stream, uint32_t& sequence)
 {
+    const size_t size = stream.size();
     size_t offset = 0;
     do {
-        const size_t count = std::min(MAX_FDAT_CHUNK,
-                                      stream.size() - offset);
+        const size_t count = std::min(MAX_FDAT_CHUNK, size - offset);
         uint8_t sequenceBytes[4];
         store_be32(sequenceBytes, sequence++);
         const uint8_t* slice = count != 0 ? stream.data() + offset : nullptr;
@@ -621,7 +624,7 @@ write_fdat(FILE* out, const std::vector<uint8_t>& stream, uint32_t& sequence)
                           { { sequenceBytes, sizeof(sequenceBytes) },
                             { slice, count } });
         offset += count;
-    } while (offset < stream.size());
+    } while (offset < size);
 }
 
 std::array<uint8_t, 26>
@@ -1103,15 +1106,20 @@ encode_candidate(const fs::path& path,
         const uint8_t header = zlib_header(level);
         const uint8_t zlibHeader[2] = { 0x78, header };
         uLong adler = static_cast<uLong>(adler32_bytes(0, nullptr, 0));
+        const bool writePibp = !interlaced && totalGroups > 1;
         uint64_t idatOffset = 0;
         uint64_t totalUncompressed = 0;
         std::vector<PibpEntry> pibp;
-        pibp.reserve(totalGroups);
+        if (writePibp) {
+            pibp.reserve(totalGroups);
+        }
 
         auto emit = [&](size_t index, const CompressedGroup& result) {
             adler = adler32_combine(adler, static_cast<uLong>(result.adler),
                                     static_cast<z_off_t>(result.uncompressedSize));
-            totalUncompressed += result.uncompressedSize;
+            if (writePibp) {
+                totalUncompressed += result.uncompressedSize;
+            }
             if (result.data.size() > std::numeric_limits<uint32_t>::max()
                 || result.uncompressedSize
                     > std::numeric_limits<uint32_t>::max()) {
@@ -1132,10 +1140,13 @@ encode_candidate(const fs::path& path,
                 || payloadSize > MAX_COMPRESSED_BYTES - idatOffset) {
                 throw std::runtime_error("compressed PNG data is too large");
             }
-            const uint64_t deflateOffset = idatOffset + (first ? 2U : 0U);
-            pibp.push_back(PibpEntry{ deflateOffset,
-                                      static_cast<uint32_t>(result.data.size()),
-                                      static_cast<uint32_t>(result.uncompressedSize) });
+            if (writePibp) {
+                const uint64_t deflateOffset = idatOffset + (first ? 2U : 0U);
+                pibp.push_back(PibpEntry{
+                    deflateOffset,
+                    static_cast<uint32_t>(result.data.size()),
+                    static_cast<uint32_t>(result.uncompressedSize) });
+            }
             write_chunk_parts(out, "IDAT", {
                 { headerData, headerSize },
                 { result.data.data(), result.data.size() },
@@ -1269,7 +1280,7 @@ encode_candidate(const fs::path& path,
                 } else {
                     filter_frame(image, frame, filterMode, scratch, filtered);
                 }
-                build_fdat(compressor, filtered, level, fdat);
+                build_fdat(compressor, filtered, header, fdat);
             };
 
             const size_t frameCount = frameIndices.size();
@@ -1479,7 +1490,7 @@ encode_candidate(const fs::path& path,
         for (const Chunk& chunk : image.after) {
             write_chunk(out, chunk.type.data(), chunk.data);
         }
-        if (!interlaced && totalGroups > 1) {
+        if (writePibp) {
             const std::vector<uint8_t> data =
                 build_pibp(pibp, chunkSize,
                            static_cast<size_t>(totalUncompressed));

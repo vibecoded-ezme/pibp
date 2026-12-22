@@ -551,7 +551,6 @@ int
 main(int argc, char** argv)
 {
     CliOptions options;
-    options.encode.cutoff = options.encode.chunkSize;
     if (!parse_options(argc, argv, options)) {
         std::fprintf(stderr, "Try 'pibp --help' for usage.\n");
         return 2;

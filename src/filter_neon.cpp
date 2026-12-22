@@ -179,9 +179,10 @@ choose_min_sum_filter_neon(const uint8_t* row,
             const uint32_t sub = absolute_byte(value);
             costs[0] += sub;
             costs[1] += sub;
-            costs[2] += absolute_byte(value - up);
+            const uint32_t upSub = absolute_byte(value - up);
+            costs[2] += upSub;
             costs[3] += absolute_byte(value - (up / 2U));
-            costs[4] += absolute_byte(value - up);
+            costs[4] += upSub;
         }
         const uint8x16_t zero = vdupq_n_u8(0);
         size_t blocks = (rowBytes - prefix) / 16;

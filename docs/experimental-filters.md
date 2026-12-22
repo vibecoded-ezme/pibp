@@ -224,7 +224,7 @@ Percent above the per-image best existing strategy, summed per category.
   `lz77entropy` is the exception: in these 0.3.0 measurements it is 0.037%
   below the per-image oracle on the 13-image suite and 0.237% above it on the
   298-file sample, where it is better than `brute` at lower CPU.  On the
-  current 0.7.2 569-file sample, `brute` is slightly closer to the oracle
+  current 0.7.3 569-file sample, `brute` is slightly closer to the oracle
   (+0.674%) than `lz77entropy` (+0.753%), while `lz77entropy` remains closest
   on the 13-image suite (+0.024%); see developer benchmarks.
 - A second round of `lz77entropy` refinements (joint length/distance entropy,

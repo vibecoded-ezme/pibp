@@ -274,7 +274,9 @@ scatter_pass_rows_raw(const uint8_t* passRaw,
         return;
     }
 
-    // Sub-byte pixels (grayscale or palette) are packed MSB first.
+    // Sub-byte pixels (grayscale or palette) are packed MSB first.  The
+    // destination raster is zeroed before scattering because these samples
+    // are ORed into shared bytes across passes.
     const unsigned mask = (1U << bitDepth) - 1U;
     for (uint32_t r = 0; r < rowCount; ++r) {
         const uint32_t py = firstRow + r;
@@ -291,13 +293,7 @@ scatter_pass_rows_raw(const uint8_t* passRaw,
             const size_t dstBit = static_cast<size_t>(x) * bitDepth;
             const unsigned dstShift =
                 8U - bitDepth - static_cast<unsigned>(dstBit % 8U);
-            // Clear the target pixel before writing so the pass does not
-            // depend on the destination buffer being zeroed.
-            const uint8_t pixelMask = static_cast<uint8_t>(mask << dstShift);
-            const uint8_t cleared = static_cast<uint8_t>(
-                dst[dstBit / 8U] & static_cast<uint8_t>(~pixelMask));
-            dst[dstBit / 8U] = static_cast<uint8_t>(
-                cleared | static_cast<uint8_t>(value << dstShift));
+            dst[dstBit / 8U] |= static_cast<uint8_t>(value << dstShift);
         }
     }
 }
@@ -355,6 +351,10 @@ public:
         pixelBytes_ = static_cast<size_t>(bitsPerPixel) / 8U;
         bpp_ = static_cast<uint8_t>(
             std::max<uint64_t>(1, (bitsPerPixel + 7U) / 8U));
+        if (interlace_ != 0 && bitDepth_ < 8) {
+            // Adam7 pass scatter ORs sub-byte samples into the shared raster.
+            std::memset(raw_, 0, rowBytes_ * static_cast<size_t>(height_));
+        }
 
         size_t maxRowLimit = rowBytes_ + 1;
         passIndex_ = 0;
@@ -2680,6 +2680,10 @@ read_png(const fs::path& path, const ReadOptions& options)
     }
     RawBuffer output;
     output.resize(rawBytes);
+    if (image.interlace != 0 && image.bitDepth < 8) {
+        // Adam7 pass scatter ORs sub-byte samples into the shared raster.
+        std::memset(output.data(), 0, rawBytes);
+    }
     if (image.interlace == 0) {
         output.prefault();
         unfilter_rows_parallel(buffer.data(), image.rowBytes, image.height,

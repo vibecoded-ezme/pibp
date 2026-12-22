@@ -66,9 +66,9 @@ choose_min_sum_filter_scalar(const uint8_t* row,
     const size_t prefix = std::min(bpp, rowBytes);
     if (maxFilter == 1) {
         for (size_t x = 0; x < prefix; ++x) {
-            const uint32_t value = row[x];
-            costs[0] += absolute_byte(value);
-            costs[1] += absolute_byte(value);
+            const uint32_t cost = absolute_byte(row[x]);
+            costs[0] += cost;
+            costs[1] += cost;
         }
         for (size_t x = prefix; x < rowBytes; ++x) {
             const uint32_t value = row[x];
@@ -83,9 +83,10 @@ choose_min_sum_filter_scalar(const uint8_t* row,
             const uint32_t sub = absolute_byte(value);
             costs[0] += sub;
             costs[1] += sub;
-            costs[2] += absolute_byte(value - up);
+            const uint32_t upSub = absolute_byte(value - up);
+            costs[2] += upSub;
             costs[3] += absolute_byte(value - (up / 2U));
-            costs[4] += absolute_byte(value - up);
+            costs[4] += upSub;
         }
         for (size_t x = prefix; x < rowBytes; ++x) {
             const uint32_t value = row[x];
