@@ -1,2 +1,16 @@
-#pragma once
-#define PIBP_VERSION "@PROJECT_VERSION@"
+#ifndef PIBP_VERSION_H
+#define PIBP_VERSION_H
+
+#define PIBP_VERSION_MAJOR @PROJECT_VERSION_MAJOR@
+#define PIBP_VERSION_MINOR @PROJECT_VERSION_MINOR@
+#define PIBP_VERSION_PATCH @PROJECT_VERSION_PATCH@
+#define PIBP_VERSION_STRING "@PROJECT_VERSION@"
+/* Public C API contract version; independent of the shared-library SOVERSION. */
+#define PIBP_API_VERSION 1
+
+/* Compatibility alias used by the CLI and internal tests. */
+#ifndef PIBP_VERSION
+#define PIBP_VERSION PIBP_VERSION_STRING
+#endif
+
+#endif /* PIBP_VERSION_H */

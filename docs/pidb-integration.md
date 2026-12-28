@@ -9,7 +9,8 @@ decode path.
   `pidb/pidb.h`).
 - `src/pidb_impl.cpp` provides the single `PIDB_IMPLEMENTATION` translation
   unit.
-- `CMakeLists.txt` adds `src/pidb_impl.cpp` to the `pibp` executable.
+- `CMakeLists.txt` adds `src/pidb_impl.cpp` to the `pibp` library targets
+  (`pibp_static` and `pibp_shared`), which the `pibp` executable links.
 - `src/png_read.cpp`:
   - `decode_chunked()` translates the validated `piBP` entry table into
     `pidb_block` descriptors:

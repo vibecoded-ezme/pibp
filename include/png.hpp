@@ -50,6 +50,9 @@ struct Image
     bool animated{ false };
     uint32_t animationFrames{ 0 };
     uint32_t animationPlays{ 0 };
+    // Number of independent chunks decoded from piBP metadata, or 0 when the
+    // image was decoded as an ordinary PNG stream.
+    size_t pibpChunks{ 0 };
     // Frames in acTL order.  The first entry is the default-image frame when
     // its fcTL appears before IDAT.
     std::vector<AnimationFrame> frames;
@@ -72,7 +75,6 @@ enum class ChunkMode
 struct ReadOptions
 {
     size_t threads{ 0 };
-    bool verbose{ false };
     ChunkMode chunkMode{ ChunkMode::Default };
     // Optional chunk names for ChunkMode::Strip and ChunkMode::Keep.
     std::vector<std::array<char, 4>> chunkList;
@@ -108,25 +110,36 @@ struct EncodeOptions
     size_t threads{ 0 };
     size_t chunkSize{ 128ULL * 1024U };
     size_t cutoff{ 128ULL * 1024U };
-    // Strategy used when `filters` is empty.
+    // Strategy used when `filters` is empty.  May be FILTER_AUTO.
     int filter{ FILTER_AUTO };
-    // Candidate strategies.  When more than one is given, each is encoded and
-    // the smallest output wins.  FILTER_AUTO entries are resolved first.
+    // Concrete candidate strategies from pibp_set_filter_list().  When more
+    // than one is given, each is encoded and the smallest output wins.
     std::vector<int> filters;
     // Emit an Adam7-interlaced PNG.  This is a testing aid: the output is a
     // single stream without independent chunks or piBP metadata.
     bool interlace{ false };
-    bool verbose{ false };
+    // Emit the private piBP metadata chunk when non-interlaced output has
+    // multiple independent compressed groups.  This does not affect chunking
+    // or compression.
+    bool pibpOutput{ true };
 };
 
 struct EncodeStats
 {
     size_t outputBytes{ 0 };
     size_t chunks{ 0 };
+    int filterMode{ 0 };
+    size_t filterCandidates{ 0 };
 };
 
 Image read_png(const fs::path& path, const ReadOptions& options = {});
+Image read_png_memory(const uint8_t* data,
+                      size_t size,
+                      const ReadOptions& options = {});
 EncodeStats write_png(const fs::path& path, const Image& image, const EncodeOptions& options);
+EncodeStats write_png_memory(const Image& image,
+                             const EncodeOptions& options,
+                             std::vector<uint8_t>& output);
 
 // Convert an 8-bit truecolor image and its APNG frames to an indexed PNG when
 // the whole image uses at most 256 distinct RGBA colors.  The conversion is

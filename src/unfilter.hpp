@@ -45,20 +45,13 @@ void unfilter_rows_parallel(const uint8_t* filtered,
                             const uint8_t* prevRow,
                             size_t threads);
 
-// Portable software implementation, and a single-row fallback used by
-// hardware backends for combinations they do not specialise.
+// Portable software implementation.
 void unfilter_rows_scalar(const uint8_t* filtered,
                           size_t rowBytes,
                           uint32_t rows,
                           uint8_t* raw,
                           uint8_t bpp,
                           const uint8_t* prevRow);
-void unfilter_row_scalar(uint8_t filter,
-                         const uint8_t* src,
-                         const uint8_t* prev,
-                         size_t rowBytes,
-                         uint8_t* dst,
-                         size_t bpp);
 
 // Unfilter one horizontal strip of a row.  `src`, `prev`, and `dst` point at
 // the first byte of the strip; `prev` is null when no previous row is
@@ -122,7 +115,8 @@ void unfilter_row_strip(uint8_t filter,
 // 0 on the calling thread; `strips - 1` background threads handle the other
 // strips and are reused across calls.  Used by the streaming decode pipeline
 // so each inflated block is unfiltered by a wavefront without respawning
-// threads.  `filtered` and `prevRow` must not overlap `raw`.
+// threads.  `filtered` must not overlap the `raw` output range, and `prevRow`
+// must not be overwritten during the call (it is only read).
 class UnfilterStripWorkers
 {
 public:

@@ -1,0 +1,11 @@
+#include "deflate_backend.hpp"
+
+@PIBP_DEFLATE_PROVIDER_DECLARATIONS@
+
+namespace pibp::deflate
+{
+void
+register_builtin_providers()
+{
+@PIBP_DEFLATE_PROVIDER_REGISTRATIONS@}
+}  // namespace pibp::deflate

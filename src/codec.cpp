@@ -1,23 +1,58 @@
 #include "codec.hpp"
+#include "deflate_ops.hpp"
+#include "internal_error.hpp"
 
+#include <algorithm>
+#include <limits>
+#include <memory>
+#include <new>
 #include <stdexcept>
-
-#include <libdeflate.h>
 
 namespace pibp
 {
+struct RawCompressorState
+{
+    explicit RawCompressorState(int level)
+        : compressor(level)
+    {
+    }
+
+    OneShotCompressor compressor;
+};
+
+struct RawDecompressorState
+{
+    OneShotDecompressor& raw()
+    {
+        if (!raw_decoder) {
+            raw_decoder = std::make_unique<OneShotDecompressor>(format::raw);
+        }
+        return *raw_decoder;
+    }
+
+    OneShotDecompressor& zlib()
+    {
+        if (!zlib_decoder) {
+            zlib_decoder = std::make_unique<OneShotDecompressor>(format::zlib);
+        }
+        return *zlib_decoder;
+    }
+
+    std::unique_ptr<OneShotDecompressor> raw_decoder;
+    std::unique_ptr<OneShotDecompressor> zlib_decoder;
+};
+
 RawCompressor::RawCompressor(int level)
 {
-    handle_ = libdeflate_alloc_compressor(level);
-    if (handle_ == nullptr) {
-        throw std::runtime_error("cannot initialize libdeflate");
+    state_ = new (std::nothrow) RawCompressorState(level);
+    if (state_ == nullptr) {
+        pibp::raise(PIBP_OUT_OF_MEMORY, "cannot initialize compression backend");
     }
 }
 
 RawCompressor::~RawCompressor()
 {
-    libdeflate_free_compressor(
-        static_cast<libdeflate_compressor*>(handle_));
+    delete state_;
 }
 
 void
@@ -26,34 +61,62 @@ RawCompressor::compress(const uint8_t* data,
                         std::vector<uint8_t>& output)
 {
     const size_t offset = output.size();
-    auto* compressor = static_cast<libdeflate_compressor*>(handle_);
-    const size_t bound =
-        libdeflate_deflate_compress_bound(compressor, size);
-    if (bound > output.max_size() - offset) {
-        throw std::runtime_error("compressed PNG chunk is too large");
+    size_t capacity = std::max<size_t>(64, size + size / 8U + 128U);
+    if (capacity > std::numeric_limits<size_t>::max() - offset) {
+        pibp::raise(PIBP_INVALID_ARGUMENT, "compressed PNG chunk is too large");
     }
-    output.resize(offset + bound);
-    const size_t written = libdeflate_deflate_compress(
-        compressor, data, size, output.data() + offset, bound);
-    if (written == 0) {
+    output.resize(offset + capacity);
+    for (;;) {
+        size_t consumed = 0;
+        size_t written = 0;
+        size_t required = 0;
+        const result status = state_->compressor.compress(
+            data, size, &consumed, output.data() + offset, capacity, &written,
+            &required);
+        if (status == result::ok) {
+            if (consumed != size) {
+                output.resize(offset);
+                pibp::raise(PIBP_ERROR, "compression failed");
+            }
+            output.resize(offset + written);
+            return;
+        }
+        if (status == result::need_output) {
+            output.resize(offset);
+            size_t next_capacity = required;
+            if (next_capacity <= capacity) {
+                if (capacity > std::numeric_limits<size_t>::max() / 2U) {
+                    pibp::raise(PIBP_INVALID_ARGUMENT, 
+                        "compressed PNG chunk is too large");
+                }
+                next_capacity = capacity * 2U;
+            }
+            if (next_capacity > output.max_size() - offset) {
+                pibp::raise(PIBP_INVALID_ARGUMENT, "compressed PNG chunk is too large");
+            }
+            capacity = next_capacity;
+            output.resize(offset + capacity);
+            continue;
+        }
         output.resize(offset);
-        throw std::runtime_error("libdeflate compression failed");
+        if (status == result::out_of_memory) {
+            throw std::bad_alloc();
+        }
+        pibp::raise(PIBP_ERROR, "compression failed");
     }
-    output.resize(offset + written);
 }
 
 RawDecompressor::RawDecompressor()
 {
-    handle_ = libdeflate_alloc_decompressor();
-    if (handle_ == nullptr) {
-        throw std::runtime_error("cannot initialize libdeflate");
+    state_ = new (std::nothrow) RawDecompressorState();
+    if (state_ == nullptr) {
+        pibp::raise(PIBP_OUT_OF_MEMORY, "cannot initialize decompression backend");
     }
 }
 
 RawDecompressor::~RawDecompressor()
 {
-    libdeflate_free_decompressor(
-        static_cast<libdeflate_decompressor*>(handle_));
+    delete state_;
 }
 
 bool
@@ -62,13 +125,14 @@ RawDecompressor::decompress(const uint8_t* input,
                             uint8_t* output,
                             size_t outputSize)
 {
-    auto* decompressor = static_cast<libdeflate_decompressor*>(handle_);
     size_t actualIn = 0;
     size_t actualOut = 0;
-    const libdeflate_result result = libdeflate_deflate_decompress_ex(
-        decompressor, input, inputSize, output, outputSize, &actualIn,
-        &actualOut);
-    return result == LIBDEFLATE_SUCCESS && actualIn == inputSize
+    const result status = state_->raw().decompress(
+        input, inputSize, output, outputSize, &actualIn, &actualOut);
+    if (status == result::out_of_memory) {
+        throw std::bad_alloc();
+    }
+    return status == result::ok && actualIn == inputSize
         && actualOut == outputSize;
 }
 
@@ -80,19 +144,18 @@ RawDecompressor::decompress_zlib(const uint8_t* input,
                                  size_t& actualInput,
                                  size_t& actualOutput)
 {
-    auto* decompressor = static_cast<libdeflate_decompressor*>(handle_);
-    size_t actualIn = 0;
-    size_t actualOut = 0;
-    const libdeflate_result result = libdeflate_zlib_decompress_ex(
-        decompressor, input, inputSize, output, outputSize, &actualIn,
-        &actualOut);
-    actualInput = actualIn;
-    actualOutput = actualOut;
-    if (result == LIBDEFLATE_SUCCESS) {
+    actualInput = 0;
+    actualOutput = 0;
+    const result status = state_->zlib().decompress(
+        input, inputSize, output, outputSize, &actualInput, &actualOutput);
+    if (status == result::ok) {
         return ZlibStatus::Ok;
     }
-    if (result == LIBDEFLATE_INSUFFICIENT_SPACE) {
+    if (status == result::need_output) {
         return ZlibStatus::InsufficientSpace;
+    }
+    if (status == result::out_of_memory) {
+        throw std::bad_alloc();
     }
     return ZlibStatus::BadData;
 }
@@ -103,7 +166,15 @@ adler32_bytes(uint32_t adler, const void* data, size_t size)
     if (adler == 0) {
         adler = 1;
     }
-    return libdeflate_adler32(adler, data, size);
+    return checksum_adler32(adler, data, size);
+}
+
+uint32_t
+adler32_combine_bytes(uint32_t first,
+                      uint32_t second,
+                      uint64_t second_length)
+{
+    return checksum_adler32_combine(first, second, second_length);
 }
 
 }  // namespace pibp

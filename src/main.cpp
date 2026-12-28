@@ -1,47 +1,261 @@
 #include <algorithm>
+#include <array>
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
-#include "common.hpp"
-#include "png.hpp"
+#include "pibp.h"
 #include "pibp_version.h"
 
 namespace
 {
+namespace fs = std::filesystem;
+
 // Named presets.  They are ordinary candidate lists: every member is encoded
 // fully and the smallest output wins.
 constexpr int FAST_FILTERS[] = {
-    pibp::FILTER_NONE, pibp::FILTER_LZ77_ENTROPY
+    PIBP_FILTER_NONE, PIBP_FILTER_LZ77_ENTROPY
 };
 constexpr int GOOD_FILTERS[] = {
-    pibp::FILTER_NONE, pibp::FILTER_BIGENT, pibp::FILTER_BRUTE,
-    pibp::FILTER_LZ77_ENTROPY
+    PIBP_FILTER_NONE, PIBP_FILTER_BIGENT, PIBP_FILTER_BRUTE,
+    PIBP_FILTER_LZ77_ENTROPY
 };
 
 // At most the fourteen concrete strategies (0-13) may be listed.  Duplicates
 // above this bound are a usage error; the encoder deduplicates the accepted
 // list.
-constexpr size_t MAX_FILTER_CANDIDATES = pibp::FILTER_LZ77_ENTROPY + 1;
+constexpr size_t MAX_FILTER_CANDIDATES = PIBP_FILTER_LZ77_ENTROPY + 1;
+
+enum class CliChunkMode
+{
+    Default,
+    StripSafe,
+    StripAll,
+    Strip,
+    Keep
+};
+
+struct CliEncodeOptions
+{
+    int level{ 6 };
+    size_t threads{ 0 };
+    size_t chunkSize{ 128ULL * 1024U };
+    size_t cutoff{ 128ULL * 1024U };
+    std::vector<int> filters;
+    bool interlace{ false };
+    bool verbose{ false };
+};
 
 struct CliOptions
 {
-    pibp::EncodeOptions encode;
-    pibp::fs::path input;
-    pibp::fs::path output;
+    CliEncodeOptions encode;
+    fs::path input;
+    fs::path output;
     bool force{ false };
     bool help{ false };
     bool version{ false };
     bool cutoffSet{ false };
     bool palette{ true };
     bool printDiff{ false };
-    pibp::ChunkMode chunkMode{ pibp::ChunkMode::Default };
+    CliChunkMode chunkMode{ CliChunkMode::Default };
     std::vector<std::array<char, 4>> chunkList;
 };
+
+struct ReadSession
+{
+    pibp_structp pibp{ nullptr };
+    pibp_infop info{ nullptr };
+
+    ~ReadSession()
+    {
+        if (pibp != nullptr) {
+            pibp_destroy_read_struct(&pibp);
+        }
+    }
+};
+
+struct WriteSession
+{
+    pibp_structp pibp{ nullptr };
+    pibp_infop info{ nullptr };
+
+    ~WriteSession()
+    {
+        if (pibp != nullptr) {
+            pibp_destroy_write_struct(&pibp);
+        }
+    }
+};
+
+pibp_chunk_mode
+to_pibp_chunk_mode(CliChunkMode mode)
+{
+    switch (mode) {
+        case CliChunkMode::StripSafe:
+            return PIBP_CHUNK_STRIP_SAFE;
+        case CliChunkMode::StripAll:
+            return PIBP_CHUNK_STRIP_ALL;
+        case CliChunkMode::Strip:
+            return PIBP_CHUNK_STRIP;
+        case CliChunkMode::Keep:
+            return PIBP_CHUNK_KEEP;
+        case CliChunkMode::Default:
+        default:
+            return PIBP_CHUNK_DEFAULT;
+    }
+}
+
+std::string
+format_size(uint64_t bytes)
+{
+    if ((bytes >= (1ULL << 20)) && (bytes % (1ULL << 20)) == 0) {
+        return std::to_string(bytes >> 20) + " MiB";
+    }
+    if ((bytes >= 1024) && (bytes % 1024) == 0) {
+        return std::to_string(bytes >> 10) + " KiB";
+    }
+    return std::to_string(bytes) + " B";
+}
+
+void
+run_cli_conversion(const CliOptions& options)
+{
+    ReadSession read;
+    read.pibp = pibp_create_read_struct();
+    if (read.pibp == nullptr) {
+        throw std::runtime_error("cannot create read context");
+    }
+    read.info = pibp_create_info_struct(read.pibp);
+    if (read.info == nullptr) {
+        throw std::runtime_error(pibp_get_error_message(read.pibp));
+    }
+    const auto check_read = [&](pibp_error error) {
+        if (error != PIBP_OK) {
+            throw std::runtime_error(pibp_get_error_message(read.pibp));
+        }
+    };
+    check_read(pibp_set_threads(read.pibp, options.encode.threads));
+    check_read(pibp_set_chunk_mode(read.pibp,
+                                   to_pibp_chunk_mode(options.chunkMode)));
+    if (!options.chunkList.empty()) {
+        std::vector<std::string> names;
+        names.reserve(options.chunkList.size());
+        for (const std::array<char, 4>& chunk : options.chunkList) {
+            names.emplace_back(chunk.data(), chunk.size());
+        }
+        std::vector<const char*> pointers;
+        pointers.reserve(names.size());
+        for (const std::string& name : names) {
+            pointers.push_back(name.c_str());
+        }
+        check_read(pibp_set_chunk_list(read.pibp, pointers.data(),
+                                       pointers.size()));
+    }
+    check_read(pibp_init_io(read.pibp, options.input.string().c_str()));
+    check_read(pibp_read_info(read.pibp, read.info));
+    check_read(pibp_read_image(read.pibp, read.info));
+    if (options.encode.verbose) {
+        const size_t chunks = pibp_get_pibp_chunk_count(read.info);
+        if (chunks != 0) {
+            std::fprintf(stderr,
+                         "decode: %zu chunk%s from piBP metadata\n",
+                         chunks, chunks == 1 ? "" : "s");
+        }
+    }
+    check_read(pibp_read_end(read.pibp));
+
+    WriteSession write;
+    write.pibp = pibp_create_write_struct();
+    if (write.pibp == nullptr) {
+        throw std::runtime_error("cannot create write context");
+    }
+    write.info = pibp_create_info_struct(write.pibp);
+    if (write.info == nullptr) {
+        throw std::runtime_error(pibp_get_error_message(write.pibp));
+    }
+    const auto check_write = [&](pibp_error error) {
+        if (error != PIBP_OK) {
+            throw std::runtime_error(pibp_get_error_message(write.pibp));
+        }
+    };
+    check_write(pibp_set_threads(write.pibp, options.encode.threads));
+    check_write(pibp_set_block_size(write.pibp, options.encode.chunkSize));
+    check_write(pibp_set_cutoff(write.pibp, options.encode.cutoff));
+    check_write(pibp_set_compression_level(write.pibp,
+                                           options.encode.level));
+    if (options.encode.filters.size() == 1) {
+        check_write(pibp_set_filter(
+            write.pibp,
+            static_cast<pibp_filter>(options.encode.filters[0])));
+    } else if (!options.encode.filters.empty()) {
+        std::vector<pibp_filter> filters;
+        filters.reserve(options.encode.filters.size());
+        for (int mode : options.encode.filters) {
+            filters.push_back(static_cast<pibp_filter>(mode));
+        }
+        check_write(pibp_set_filter_list(write.pibp, filters.data(),
+                                         filters.size()));
+    }
+    check_write(pibp_set_interlace(write.pibp,
+                                   options.encode.interlace ? 1 : 0));
+    check_write(pibp_set_palette_reduction(write.pibp,
+                                           options.palette ? 1 : 0));
+    const std::string outputPath = options.output.string();
+    check_write(pibp_init_io(write.pibp, outputPath.c_str()));
+    check_write(pibp_transfer_image(write.pibp, write.info,
+                                    read.pibp, read.info));
+    pibp_destroy_read_struct(&read.pibp);
+    check_write(pibp_write_info(write.pibp, write.info));
+    if (options.encode.verbose && pibp_get_palette_reduced(write.info)) {
+        std::fprintf(stderr, "palette: %zu entries, %u-bit indices\n",
+                     pibp_get_palette_entries(write.info),
+                     static_cast<unsigned>(pibp_get_bit_depth(write.info)));
+    }
+    check_write(pibp_write_image(write.pibp, write.info));
+    check_write(pibp_write_end(write.pibp));
+    if (options.encode.verbose) {
+        if (pibp_is_deinterlaced(write.info)) {
+            std::fprintf(stderr, "interlace: Adam7 input de-interlaced\n");
+        }
+        if (options.encode.interlace) {
+            std::fprintf(stderr, "interlace: writing Adam7 output\n");
+        }
+        if (pibp_is_animated(write.info)) {
+            const uint32_t frames = pibp_get_frame_count(write.info);
+            std::fprintf(stderr, "apng: %u animation frame%s re-encoded\n",
+                         frames, frames == 1 ? "" : "s");
+        }
+        std::fprintf(stderr, "filter: %s",
+                     pibp_get_filter_name(
+                         pibp_get_selected_filter(write.info)));
+        const size_t candidates =
+            pibp_get_filter_candidate_count(write.info);
+        if (candidates > 1) {
+            std::fprintf(stderr, " (best of %zu)", candidates);
+        }
+        std::fputc('\n', stderr);
+        const size_t outputBytes = pibp_get_output_bytes(write.info);
+        const size_t chunks = pibp_get_output_chunks(write.info);
+        const uint32_t width = pibp_get_width(write.info);
+        const uint32_t height = pibp_get_height(write.info);
+        const size_t rawBytes = pibp_get_rowbytes(write.info) * height;
+        std::fprintf(stderr,
+                     "%s: %ux%u, %zu chunk%s, %s -> %s (%.3fx)\n",
+                     outputPath.c_str(), width, height,
+                     chunks, chunks == 1 ? "" : "s",
+                     format_size(rawBytes).c_str(),
+                     format_size(outputBytes).c_str(),
+                     outputBytes == 0 ? 0.0
+                         : static_cast<double>(rawBytes) / outputBytes);
+    }
+}
 
 void
 usage(bool verbose)
@@ -54,7 +268,7 @@ Options:
   -b N               Target uncompressed chunk size in KiB (default 128,
                      4..131072; alias --block-size)
   -p N               Worker threads for encoding and decoding
-                     (0 = all logical CPUs, max 64, default; alias --threads)
+                     (0 = all logical CPUs, or 1..64; default 0; alias --threads)
   -l N               Compression level 0..9 (default 6; alias --level)
   -o FILE            Output path (alternative to positional OUTPUT)
   -f, --force        Overwrite an existing output file
@@ -72,7 +286,7 @@ Options:
   -b N               Target uncompressed chunk size in KiB (default 128,
                      4..131072; alias --block-size)
   -p N               Worker threads for encoding and decoding
-                     (0 = all logical CPUs, max 64, default; alias --threads)
+                     (0 = all logical CPUs, or 1..64; default 0; alias --threads)
   -l N               Compression level 0..9 (default 6; alias --level)
   -o FILE            Output path (alternative to positional OUTPUT)
   -f, --force        Overwrite an existing output file
@@ -93,7 +307,7 @@ Options:
                      12 lz77, 13 lz77entropy
                      Names and ranges such as 0-13 are accepted;
                      all = 0-13, fast = 0,13, good = 0,8,9,13
-                     auto searches 0-5, default.
+                     auto searches 0-5, default; it must be used alone.
                      With --interlace it selects one per Adam7 pass.
                      Several filters are all encoded and the smallest
                      output wins
@@ -157,35 +371,35 @@ bool
 parse_filter_name(const std::string& text, int& filter)
 {
     if (text == "none") {
-        filter = pibp::FILTER_NONE;
+        filter = PIBP_FILTER_NONE;
     } else if (text == "sub") {
-        filter = pibp::FILTER_SUB;
+        filter = PIBP_FILTER_SUB;
     } else if (text == "up") {
-        filter = pibp::FILTER_UP;
+        filter = PIBP_FILTER_UP;
     } else if (text == "average") {
-        filter = pibp::FILTER_AVERAGE;
+        filter = PIBP_FILTER_AVERAGE;
     } else if (text == "paeth") {
-        filter = pibp::FILTER_PAETH;
+        filter = PIBP_FILTER_PAETH;
     } else if (text == "adaptive" || text == "minsum") {
-        filter = pibp::FILTER_MIN_SUM;
+        filter = PIBP_FILTER_MIN_SUM;
     } else if (text == "entropy") {
-        filter = pibp::FILTER_ENTROPY;
+        filter = PIBP_FILTER_ENTROPY;
     } else if (text == "bigrams") {
-        filter = pibp::FILTER_BIGRAMS;
+        filter = PIBP_FILTER_BIGRAMS;
     } else if (text == "bigent") {
-        filter = pibp::FILTER_BIGENT;
+        filter = PIBP_FILTER_BIGENT;
     } else if (text == "brute") {
-        filter = pibp::FILTER_BRUTE;
+        filter = PIBP_FILTER_BRUTE;
     } else if (text == "runlength") {
-        filter = pibp::FILTER_RUN_LENGTH;
+        filter = PIBP_FILTER_RUN_LENGTH;
     } else if (text == "conditionalentropy") {
-        filter = pibp::FILTER_CONDITIONAL_ENTROPY;
+        filter = PIBP_FILTER_CONDITIONAL_ENTROPY;
     } else if (text == "lz77" || text == "lz77matchpotential") {
-        filter = pibp::FILTER_LZ77;
+        filter = PIBP_FILTER_LZ77;
     } else if (text == "lz77entropy") {
-        filter = pibp::FILTER_LZ77_ENTROPY;
+        filter = PIBP_FILTER_LZ77_ENTROPY;
     } else if (text == "auto") {
-        filter = pibp::FILTER_AUTO;
+        filter = PIBP_FILTER_AUTO;
     } else {
         return false;
     }
@@ -248,10 +462,11 @@ parse_chunk_list(const std::string& text,
                  const char* option)
 {
     const size_t before = chunks.size();
+    const size_t textSize = text.size();
     size_t start = 0;
-    while (start <= text.size()) {
+    while (start <= textSize) {
         const size_t comma = text.find(',', start);
-        const size_t end = comma == std::string::npos ? text.size() : comma;
+        const size_t end = comma == std::string::npos ? textSize : comma;
         const std::string token = trim(text.substr(start, end - start));
         if (token.empty()) {
             std::fprintf(stderr, "pibp: empty chunk name in %s\n", option);
@@ -285,17 +500,18 @@ bool
 parse_filter_list(const std::string& text, std::vector<int>& filters)
 {
     const size_t before = filters.size();
+    const size_t textSize = text.size();
     size_t start = 0;
-    while (start <= text.size()) {
+    while (start <= textSize) {
         const size_t comma = text.find(',', start);
-        const size_t end = comma == std::string::npos ? text.size() : comma;
+        const size_t end = comma == std::string::npos ? textSize : comma;
         const std::string token = trim(text.substr(start, end - start));
         if (token.empty()) {
             return false;
         }
         if (token == "all") {
-            for (int value = pibp::FILTER_NONE;
-                 value <= pibp::FILTER_LZ77_ENTROPY; ++value) {
+            for (int value = PIBP_FILTER_NONE;
+                 value <= PIBP_FILTER_LZ77_ENTROPY; ++value) {
                 filters.push_back(value);
             }
         } else if (token == "fast") {
@@ -318,7 +534,7 @@ parse_filter_list(const std::string& text, std::vector<int>& filters)
                 uint64_t high = 0;
                 if (!parse_u64(lowText.c_str(), low)
                     || !parse_u64(highText.c_str(), high)
-                    || low > high || high > pibp::FILTER_LZ77_ENTROPY) {
+                    || low > high || high > PIBP_FILTER_LZ77_ENTROPY) {
                     return false;
                 }
                 for (uint64_t value = low; value <= high; ++value) {
@@ -327,9 +543,8 @@ parse_filter_list(const std::string& text, std::vector<int>& filters)
             } else {
                 uint64_t value = 0;
                 int filter = 0;
-                if (all_digits(token)) {
-                    if (!parse_u64(token.c_str(), value)
-                        || value > pibp::FILTER_LZ77_ENTROPY) {
+                if (parse_u64(token.c_str(), value)) {
+                    if (value > PIBP_FILTER_LZ77_ENTROPY) {
                         return false;
                     }
                     filters.push_back(static_cast<int>(value));
@@ -353,8 +568,8 @@ parse_options(int argc, char** argv, CliOptions& options)
 {
     bool endOfOptions = false;
     std::vector<std::string> positional;
-    auto set_chunk_mode = [&](pibp::ChunkMode mode) {
-        if (options.chunkMode != pibp::ChunkMode::Default) {
+    auto set_chunk_mode = [&](CliChunkMode mode) {
+        if (options.chunkMode != CliChunkMode::Default) {
             std::fprintf(stderr,
                          "pibp: conflicting chunk selection options\n");
             return false;
@@ -415,12 +630,12 @@ parse_options(int argc, char** argv, CliOptions& options)
                 return false;
             }
             uint64_t value = 0;
-            if (!parse_u64(argv[index], value)) {
-                std::fprintf(stderr, "pibp: -p needs a non-negative integer\n");
+            if (!parse_u64(argv[index], value) || value > PIBP_MAX_THREADS) {
+                std::fprintf(stderr, "pibp: -p must be 0..%u\n",
+                             (unsigned)PIBP_MAX_THREADS);
                 return false;
             }
-            options.encode.threads = static_cast<size_t>(
-                std::min<uint64_t>(value, pibp::MAX_THREADS));
+            options.encode.threads = static_cast<size_t>(value);
             continue;
         }
         if (!endOfOptions && (arg == "-l" || arg == "--level")) {
@@ -451,6 +666,15 @@ parse_options(int argc, char** argv, CliOptions& options)
                              MAX_FILTER_CANDIDATES);
                 return false;
             }
+            if (options.encode.filters.size() > 1
+                && std::find(options.encode.filters.begin(),
+                             options.encode.filters.end(),
+                             static_cast<int>(PIBP_FILTER_AUTO))
+                       != options.encode.filters.end()) {
+                std::fprintf(stderr,
+                             "pibp: auto filter must be selected alone\n");
+                return false;
+            }
             continue;
         }
         if (!endOfOptions && arg == "-o") {
@@ -474,13 +698,13 @@ parse_options(int argc, char** argv, CliOptions& options)
             continue;
         }
         if (!endOfOptions && arg == "--strip-safe") {
-            if (!set_chunk_mode(pibp::ChunkMode::StripSafe)) {
+            if (!set_chunk_mode(CliChunkMode::StripSafe)) {
                 return false;
             }
             continue;
         }
         if (!endOfOptions && arg == "--strip-all") {
-            if (!set_chunk_mode(pibp::ChunkMode::StripAll)) {
+            if (!set_chunk_mode(CliChunkMode::StripAll)) {
                 return false;
             }
             continue;
@@ -490,7 +714,7 @@ parse_options(int argc, char** argv, CliOptions& options)
                 std::fprintf(stderr, "pibp: %s needs a list\n", arg.c_str());
                 return false;
             }
-            if (options.chunkMode != pibp::ChunkMode::Default) {
+            if (options.chunkMode != CliChunkMode::Default) {
                 std::fprintf(stderr,
                              "pibp: conflicting chunk selection options\n");
                 return false;
@@ -501,8 +725,8 @@ parse_options(int argc, char** argv, CliOptions& options)
                 return false;
             }
             options.chunkMode = arg == "--strip"
-                ? pibp::ChunkMode::Strip
-                : pibp::ChunkMode::Keep;
+                ? CliChunkMode::Strip
+                : CliChunkMode::Keep;
             continue;
         }
         if (!endOfOptions && arg == "--no-palette") {
@@ -571,16 +795,16 @@ main(int argc, char** argv)
 
     try {
         std::error_code error;
-        const pibp::fs::file_status outputStatus =
-            pibp::fs::symlink_status(options.output, error);
+        const fs::file_status outputStatus =
+            fs::symlink_status(options.output, error);
         if (error && error != std::errc::no_such_file_or_directory) {
             throw std::runtime_error("cannot inspect output path: "
                                      + error.message());
         }
         error.clear();
         const bool outputExists =
-            outputStatus.type() != pibp::fs::file_type::not_found;
-        if (pibp::fs::is_symlink(outputStatus)) {
+            outputStatus.type() != fs::file_type::not_found;
+        if (fs::is_symlink(outputStatus)) {
             throw std::runtime_error("refusing to write to a symlink: "
                                      + options.output.string());
         }
@@ -589,45 +813,29 @@ main(int argc, char** argv)
                 throw std::runtime_error("output exists (use -f to overwrite): "
                                          + options.output.string());
             }
-            if (!pibp::fs::is_regular_file(outputStatus)) {
+            if (!fs::is_regular_file(outputStatus)) {
                 throw std::runtime_error("refusing to replace a non-regular file: "
                                          + options.output.string());
             }
             std::error_code equivalentError;
-            if (pibp::fs::equivalent(options.input, options.output,
+            if (fs::equivalent(options.input, options.output,
                                      equivalentError)
                 && !equivalentError) {
                 throw std::runtime_error("input and output are the same file");
             }
         }
-        const pibp::ReadOptions readOptions{
-            options.encode.threads, options.encode.verbose,
-            options.chunkMode, options.chunkList };
-        pibp::Image image = pibp::read_png(options.input, readOptions);
-        if (options.palette && pibp::reduce_to_palette(image)
-            && options.encode.verbose) {
-            size_t entries = 0;
-            for (const pibp::Chunk& chunk : image.before) {
-                if (std::memcmp(chunk.type.data(), "PLTE", 4) == 0) {
-                    entries = chunk.data.size() / 3U;
-                    break;
-                }
-            }
-            std::fprintf(stderr, "palette: %zu entries, %u-bit indices\n",
-                         entries, static_cast<unsigned>(image.bitDepth));
-        }
-        pibp::write_png(options.output, image, options.encode);
+        run_cli_conversion(options);
         if (options.printDiff) {
             std::error_code inputSizeError;
             const auto inputBytes =
-                pibp::fs::file_size(options.input, inputSizeError);
+                fs::file_size(options.input, inputSizeError);
             if (inputSizeError) {
                 throw std::runtime_error("cannot inspect input size: "
                                          + inputSizeError.message());
             }
             std::error_code outputSizeError;
             const auto outputBytes =
-                pibp::fs::file_size(options.output, outputSizeError);
+                fs::file_size(options.output, outputSizeError);
             if (outputSizeError) {
                 throw std::runtime_error("cannot inspect output size: "
                                          + outputSizeError.message());

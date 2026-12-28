@@ -15,20 +15,25 @@ standard zlib stream.
   Other unsafe-to-copy chunks are dropped.  `--strip-safe`, `--strip-all`,
   `--strip LIST`, and `--keep LIST` select stricter stripping or an explicit
   keep list.  A valid `piBP` chunk selects the parallel decoder.
-- **Palette reducer** (`src/png_write.cpp`): converts 8-bit truecolor images
-  with at most 256 exact RGBA colors to indexed PNGs, sharing one palette
-  across the default image and APNG frames.
+- **Palette reducer** (`src/png_write.cpp`): when enabled (CLI default;
+  opt-in in the library), converts 8-bit truecolor images with at most 256
+  exact RGBA colors to indexed PNGs, sharing one palette across the default
+  image and APNG frames.
 - **Chunk planner** (`src/png_write.cpp`): groups scanlines into independent
   blocks of roughly `-b` bytes of filtered data.
-- **Filter selector** (`src/png_write.cpp`): chooses one row filter per row, or
+- **Filter selector** (`src/filter.cpp`): chooses one row filter per row, or
   searches strategies for the whole image.
-- **Compressor**: zlib-ng raw DEFLATE per independent chunk and for the
-  interlaced single-stream output.  A persistent worker pool compresses chunks
-  in order-independent waves.  Complete raw DEFLATE streams (non-interlaced
-  single-chunk and `--cutoff` encoding plus APNG frames) use libdeflate, which
-  also decompresses `piBP` chunks, decodes small buffered PNG images, and
-  computes CRC-32/Adler-32 checksums.
-- **Writer**: streams IDAT chunks as waves complete, then writes re-encoded
+- **Compressor**: the selected streaming provider (zlib-ng compatibility API
+  by default, upstream/system zlib, or the optional ISA-L provider) produces
+  raw DEFLATE per independent chunk and for the interlaced single-stream
+  output.  A persistent worker pool compresses chunks through a bounded
+  in-flight pipeline.  Complete raw DEFLATE streams (non-interlaced
+  single-chunk and `--cutoff` encoding plus APNG frames) use the selected
+  one-shot provider (libdeflate when enabled, otherwise ISA-L or the selected
+  zlib implementation), which also decompresses `piBP` chunks, decodes small
+  buffered PNG images, and computes checksums.  Provider selection is internal
+  and preserves independent operation selection and capability checks.
+- **Writer**: streams IDAT chunks in order as they complete, then writes re-encoded
   `fcTL`/`fdAT` frame groups, retained trailing ancillary chunks, the private
   `piBP` layout chunk, and `IEND`.
 - **piBP decoder**: describes each independent chunk as a `pidb_block` and
@@ -69,8 +74,9 @@ unfilter and Adam7 pass logic as the default image.  Frame pixels are kept in
 the IHDR sample format.  Because each frame is a complete independent zlib
 stream, completed frames are decoded in parallel on worker threads; the
 compressed input and concurrent raw-buffer work are bounded.  The writer
-filters and compresses non-default frames in parallel with per-worker libdeflate
-compressors, reusing each worker's filtered/output buffers across frames, then
+filters and compresses non-default frames in parallel with per-worker
+one-shot compressors (libdeflate when enabled, otherwise ISA-L or zlib),
+reusing each worker's filtered/output buffers across frames, then
 emits fresh `fcTL`/`fdAT` groups in the original order and with the original
 rectangle, delay, dispose, and blend metadata.  Frame-decode workers likewise
 reuse one codec state and row/pass scratch buffers across frames.  Compressed
@@ -129,22 +135,25 @@ arithmetic and the emitted filter bytes are unchanged.
 
 ## Parallel encoding
 
-Worker threads, their zlib-ng streams, and their filter scratch state are
-created once per image.  Chunks are grouped into waves of roughly twice the
-worker count; workers compress their slices of a wave in parallel, then the main
-thread waits for the wave and emits its results in order before starting the
-next wave.  A single wave buffer is reused, so memory stays bounded without
-re-creating threads or scratch tables per batch.  The wave batch is also capped
-so one wave holds at most 128 MiB of filtered input, which bounds memory for
-very large `-b` values.
+Worker threads, their compression streams, and their filter scratch state are
+created once per image.  Compressed groups are passed through a bounded ring of
+slots, initially about twice the worker count; workers claim the next group as
+soon as a slot is free and the main thread emits completed slots in group order,
+freeing them for reuse.  This keeps workers busy without waiting at a barrier
+for the slowest group, while memory stays bounded without re-creating threads
+or scratch tables.  The ring budget is 128 MiB, which bounds in-flight group
+input for very large `-b` values; an oversized one-row group falls back to the
+serial path with one group-sized buffer.
 
 Chunk size and the single-shot cutoff interact:
 
-- Below `--cutoff` bytes of filtered data, the image is compressed as one chunk
-  with no worker pool.
+- At or below `--cutoff` bytes of filtered data, the image is compressed as one
+  chunk with no worker pool.
 - Above it, the chunked path is used.
-- The default cutoff tracks `-b` (128 KiB); `--cutoff 0` always uses the
-  chunked path, which is useful for testing and benchmarking.
+- In the CLI, the default cutoff tracks `-b` (128 KiB); the library's
+  `pibp_set_block_size()` and `pibp_set_cutoff()` defaults are independent.
+  `--cutoff 0` always uses the chunked path, which is useful for testing and
+  benchmarking.
 
 Larger chunks improve ratio but leave workers idle on small images; smaller
 chunks improve parallelism at a small ratio cost.  The default values and
@@ -159,7 +168,7 @@ strategies on samples of that pass, and falls back to one uniform strategy when
 that compresses better.  Because pass rows cannot be decoded independently, the
 output is a single deflate stream with one IDAT and no `piBP`; `-b` and `-p`
 have no effect on the chunk layout.  Filtering and compression are done one pass
-at a time through zlib-ng's streaming interface, so only the current pass is
+at a time through the selected streaming interface, so only the current pass is
 resident rather than the whole raster.
 APNG frames are interlaced individually with their own Adam7 pass layouts.
 
@@ -168,8 +177,9 @@ APNG frames are interlaced individually with their own Adam7 pass layouts.
 A normal PNG without `piBP` is decoded in one of two ways.  Small
 non-animated images whose input file, filtered scanlines, and raw raster
 together fit in a 96 MiB budget, and whose input file is at most 15/16 of the
-raw raster, buffer the complete compressed stream and inflate it with
-libdeflate into an uninitialized filtered buffer.  Non-interlaced rasters
+raw raster, buffer the complete compressed stream and inflate it with the selected
+one-shot provider (libdeflate when enabled, otherwise ISA-L or zlib) into an
+uninitialized filtered buffer.  Non-interlaced rasters
 unfilter in place for one worker or less than 4 MiB of raster data, and
 otherwise unfilter into a separate raw buffer with a horizontal strip wavefront
 (up to eight strips); this keeps peak memory near the roughly 100 MiB
@@ -177,18 +187,19 @@ small-image target without staging source rows.  Interlaced rasters unfilter
 bounded Adam7 pass blocks through the same wavefront and scatter them into the
 progressive raster; decoded buffers are pre-faulted before worker writes.
 Stored or weakly compressed inputs, larger images, and APNG default streams
-stream through zlib-ng while the chunks are read: a block of rows (at most
-256 KiB) is inflated, unfiltered against the previous output row, and
-discarded, so neither the compressed stream nor a whole-image filtered raster
-is retained (streaming Adam7 input additionally keeps the current pass buffer
-until that pass is complete).  Large non-interlaced streams (at least 8 MiB of
+stream through the selected streaming provider while the chunks are read: a
+block of rows (at most 256 KiB) is inflated, unfiltered against the previous
+output row, and discarded, so neither the compressed stream nor a whole-image
+filtered raster is retained (streaming Adam7 input additionally keeps the
+current pass buffer until that pass is complete).  Large non-interlaced streams (at least 8 MiB of
 filtered data, more than one worker, and rows no wider than 4 MiB)
 double-buffer 2 MiB row blocks so the reader inflates the next block while a
 background thread unfilters the previous one with the persistent strip
 wavefront pool; together with the inflating thread the worker count stays
 within the requested thread count.  Other streams, including animated defaults,
 unfilter each block synchronously.  APNG frames use the streaming row decoder
-for stored, weakly compressed, or interlaced frames, and libdeflate in place
+for stored, weakly compressed, or interlaced frames, and the one-shot
+provider in place
 for non-interlaced frames whose compressed data is at most 15/16 of the
 filtered raster.  With valid `piBP` metadata, decoding takes the
 chunked path:
@@ -201,13 +212,16 @@ chunked path:
 
 The bundled `include/pidb.h` library runs the chunk jobs in parallel and
 supplies per-block validation, worker-state lifetimes, and SYNC_FLUSH scratch
-handling; pibp's inflate callback uses libdeflate and a reusable group-sized
+handling; pibp's inflate callback uses the selected one-shot provider and a reusable group-sized
 filtered buffer per worker, so the decoder does not keep a whole-image filtered
 copy.  The total filtered buffers held by the parallel decoder are capped at
 128 MiB, except that a single group larger than that requires one buffer sized
-to the group.  Once the default image is decoded, the compressed IDAT stream and
-`piBP` metadata are released before APNG frames are decoded.  For streamed
-(non-piBP) input, each APNG frame is queued to a bounded frame-decode pool when
+to the group.  `pidb_block` descriptors are filled directly while the `piBP`
+entry table is validated, without an intermediate entry vector.  The raw
+`piBP` metadata payload and chunk-size table are released after validation and
+before the output raster is allocated; the compressed IDAT stream is released
+once the default image is decoded, before APNG frames are decoded.
+For streamed (non-piBP) input, each APNG frame is queued to a bounded frame-decode pool when
 the next `fcTL` or `IEND` closes it; a worker decodes and unfilters it while the
 main thread continues reading.  `piBP` input decodes its non-default frames
 through the same pool after the default image.  Compressed frame input and
@@ -267,9 +281,12 @@ depend on the host CPU.
 ## Threads
 
 `-p 0` uses every logical CPU, capped at 64.  An explicit `-p N` uses `N`
-workers, also capped at 64.  The same value controls encoding and decoding
-(including `piBP` and APNG frame work).  The output is deterministic and
-independent of the worker count.
+workers and must be 0..64; larger values are rejected by the CLI.  The same
+value controls encoding and decoding
+(including `piBP` and APNG frame work).  For a fixed filter mode the output is
+deterministic and independent of the worker count; auto-filter sampling uses
+a smaller sample budget when the resolved worker count is one, so
+single-thread output can differ from multi-thread output.
 
 ## Memory and trade-offs
 
@@ -283,7 +300,7 @@ a buffered PNG decode whose input file, filtered raster, and raw raster fit a
 96 MiB combined budget (with a bounded Adam7 pass block buffer of at most
 about 4 MiB for interlaced input; the overlapping `unfilter_rows_parallel`
 API keeps a 2 MiB staging buffer when callers pass overlapping source and
-destination), and the bounded compressed wave buffer for encoding. Decoded
+destination), and the bounded compressed-group ring buffer for encoding. Decoded
 APNG frames share the same 512 MiB raw-pixel budget with the default image, and
 a single frame is capped at 256 MiB.  Compressed frame data is capped at
 512 MiB per frame and 512 MiB across the whole animation.  Parallel frame
@@ -293,14 +310,24 @@ encoding bounds concurrent filtered frame work (256 MiB) plus the APNG
 compressed-data budget.
 Per-worker scratch for the heuristic filters is small; both `lz77` and
 `lz77entropy` use a shared generation-stamped hash head of up to 512 KiB.
+The Brute strategy's compressor and trial buffers are reused per worker across
+row groups and Adam7 passes, and interlaced filtering appends pass rows
+directly into the final filtered buffer rather than keeping a pass-sized copy.
+`piBP` metadata is decoded directly from the chunk payload into `pidb` block
+descriptors without an intermediate entry vector, and the `piBP` chunk is
+written directly from the encoder's entry table without a temporary payload
+buffer.
 
 The design trades a little ratio for parallel speed: independent chunks break
 long-range matches at chunk boundaries, and non-final chunks pay a sync flush.
 The defaults keep that cost to about 1–3% on the benchmark images while making
-encoding and `piBP` decoding scale across cores.  Complete-stream work uses
-libdeflate, including small buffered PNG decodes; zlib-ng's streaming interface
-remains the right fit for the sync-flushed fragments in the parallel path and
-for larger or APNG streaming decodes.
+encoding and `piBP` decoding scale across cores.  In the default build
+complete-stream work uses libdeflate, including small buffered PNG decodes;
+the selected streaming interface remains the right fit for the sync-flushed
+fragments in the parallel path and for larger or APNG streaming decodes.
+Builds can select upstream zlib or system zlib instead of zlib-ng, enable the
+optional ISA-L provider, or disable libdeflate; backend selection stays
+private to the library.
 
 ## Limitations
 

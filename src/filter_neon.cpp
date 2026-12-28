@@ -11,7 +11,7 @@ namespace pibp
 namespace
 {
 // Flush the 32-bit vector accumulators into the 64-bit row totals at least
-// this often.  Each block adds at most 512 per 32-bit lane.
+// this often.  Each block adds at most 1020 per 32-bit lane.
 constexpr size_t NEON_ACCUM_BLOCKS = 1ULL << 16;
 
 #if defined(__GNUC__) || defined(__clang__)

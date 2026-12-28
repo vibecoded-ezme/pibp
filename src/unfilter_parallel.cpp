@@ -1,10 +1,14 @@
 #include "unfilter.hpp"
+#include "internal_error.hpp"
+#include "worker.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -52,23 +56,30 @@ public:
     {
     }
 
-    void wait()
+    bool wait(const std::atomic<bool>& abort)
     {
+        if (abort.load(std::memory_order_acquire)) {
+            return false;
+        }
         const unsigned generation =
             generation_.load(std::memory_order_acquire);
         if (arrived_.fetch_add(1, std::memory_order_acq_rel) + 1U
             == threads_) {
             arrived_.store(0, std::memory_order_relaxed);
             generation_.fetch_add(1, std::memory_order_release);
-            return;
+            return true;
         }
         unsigned spins = 0;
         while (generation_.load(std::memory_order_acquire) == generation) {
+            if (abort.load(std::memory_order_acquire)) {
+                return false;
+            }
             if (++spins == 1024U) {
                 spins = 0;
                 std::this_thread::yield();
             }
         }
+        return !abort.load(std::memory_order_acquire);
     }
 
 private:
@@ -77,22 +88,28 @@ private:
     alignas(64) std::atomic<unsigned> generation_{ 0 };
 };
 
-void
-wait_progress(const ProgressFlag& flag, uint32_t target)
+bool
+wait_progress(const ProgressFlag& flag,
+              uint32_t target,
+              const std::atomic<bool>& abort)
 {
     unsigned spins = 0;
     while (flag.value.load(std::memory_order_acquire) < target) {
+        if (abort.load(std::memory_order_acquire)) {
+            return false;
+        }
         if (++spins == 1024U) {
             spins = 0;
             std::this_thread::yield();
         }
     }
+    return true;
 }
 
 // One strip worker's pass over `rows` block rows.  `blockFiltered` has
 // `stride` bytes per row, `blockRaw` points at the first destination row, and
 // `firstPrev` (when non-null) is the row above block row 0.
-void
+bool
 wavefront_block_strip(size_t k,
                       size_t x0,
                       size_t width,
@@ -103,14 +120,20 @@ wavefront_block_strip(size_t k,
                       size_t rowBytes,
                       uint8_t bpp,
                       const uint8_t* firstPrev,
-                      ProgressFlag* progress)
+                      ProgressFlag* progress,
+                      const std::atomic<bool>& abort)
 {
     for (uint32_t r = 0; r < rows; ++r) {
+        if (abort.load(std::memory_order_acquire)) {
+            return false;
+        }
         const uint8_t* rowFiltered =
             blockFiltered + static_cast<size_t>(r) * stride;
         const uint8_t filter = rowFiltered[0];
         if (k != 0 && filter != 0 && filter != 2) {
-            wait_progress(progress[k - 1], r + 1U);
+            if (!wait_progress(progress[k - 1], r + 1U, abort)) {
+                return false;
+            }
         }
         const uint8_t* src = rowFiltered + 1U + x0;
         uint8_t* dst = blockRaw + static_cast<size_t>(r) * rowBytes + x0;
@@ -128,6 +151,7 @@ wavefront_block_strip(size_t k,
         unfilter_row_strip(filter, src, prev, dst, width, bpp, left, upLeft);
         progress[k].value.store(r + 1U, std::memory_order_release);
     }
+    return true;
 }
 }  // namespace
 
@@ -153,7 +177,7 @@ unfilter_rows_parallel(const uint8_t* filtered,
     // an invalid filter, which must not escape a worker thread.
     for (uint32_t y = 0; y < rows; ++y) {
         if (filtered[static_cast<size_t>(y) * stride] > 4U) {
-            throw std::runtime_error("invalid PNG row filter");
+            pibp::raise(PIBP_INVALID_PNG, "invalid PNG row filter");
         }
     }
 
@@ -208,14 +232,30 @@ unfilter_rows_parallel(const uint8_t* filtered,
         scratch.reset(new uint8_t[blockRows * stride]);
     }
 
-    std::vector<ProgressFlag> progress(strips);
+    std::array<ProgressFlag, MAX_STRIPS> progress;
     SpinBarrier barrier(strips);
+    std::atomic<bool> go{ false };
+    std::atomic<bool> abortFlag{ false };
+    std::mutex errorMutex;
+    std::exception_ptr firstError;
+    const auto record_error = [&](std::exception_ptr error) {
+        {
+            std::lock_guard<std::mutex> lock(errorMutex);
+            if (!firstError) {
+                firstError = error;
+            }
+        }
+        abortFlag.store(true, std::memory_order_release);
+    };
 
     const auto run_strip = [&](size_t k) {
         const size_t x0 = stripStart[k];
         const size_t x1 = stripStart[k + 1];
         const size_t width = x1 - x0;
         for (uint32_t y0 = 0; y0 < rows; y0 += blockRows) {
+            if (abortFlag.load(std::memory_order_acquire)) {
+                return;
+            }
             const uint32_t count = static_cast<uint32_t>(
                 std::min<size_t>(blockRows, rows - y0));
             const uint8_t* blockFiltered = filtered
@@ -230,29 +270,31 @@ unfilter_rows_parallel(const uint8_t* filtered,
                                 blockFiltered + begin, end - begin);
                 }
                 progress[k].value.store(0, std::memory_order_relaxed);
-                barrier.wait();
+                if (!barrier.wait(abortFlag)) {
+                    return;
+                }
                 blockFiltered = scratch.get();
             }
             uint8_t* blockRaw =
                 raw + static_cast<size_t>(y0) * rowBytes;
             const uint8_t* firstPrev = y0 == 0 ? prevRow
                 : raw + (static_cast<size_t>(y0) - 1U) * rowBytes;
-            wavefront_block_strip(k, x0, width, blockFiltered, stride,
-                                  count, blockRaw, rowBytes, bpp, firstPrev,
-                                  progress.data());
-            if (staged) {
-                barrier.wait();
+            if (!wavefront_block_strip(k, x0, width, blockFiltered, stride,
+                                       count, blockRaw, rowBytes, bpp,
+                                       firstPrev, progress.data(), abortFlag)) {
+                return;
+            }
+            if (staged && !barrier.wait(abortFlag)) {
+                return;
             }
         }
     };
 
-    std::atomic<bool> go{ false };
-    std::atomic<bool> abortFlag{ false };
-    std::vector<std::thread> workers;
-    workers.reserve(strips - 1U);
+    std::array<std::thread, MAX_STRIPS> workers;
+    size_t workerCount = 0;
     try {
         for (size_t k = 1; k < strips; ++k) {
-            workers.emplace_back([&, k]() {
+            workers[workerCount++] = spawn_worker([&, k]() {
                 unsigned spins = 0;
                 while (!go.load(std::memory_order_acquire)) {
                     if (abortFlag.load(std::memory_order_acquire)) {
@@ -263,23 +305,35 @@ unfilter_rows_parallel(const uint8_t* filtered,
                         std::this_thread::yield();
                     }
                 }
-                run_strip(k);
+                try {
+                    run_strip(k);
+                } catch (...) {
+                    record_error(std::current_exception());
+                }
             });
         }
     } catch (...) {
         abortFlag.store(true, std::memory_order_release);
-        for (std::thread& worker : workers) {
-            if (worker.joinable()) {
-                worker.join();
+        for (size_t i = 0; i < workerCount; ++i) {
+            if (workers[i].joinable()) {
+                workers[i].join();
             }
         }
-        unfilter_rows(filtered, rowBytes, rows, raw, bpp, prevRow);
-        return;
+        throw;
     }
     go.store(true, std::memory_order_release);
-    run_strip(0);
-    for (std::thread& worker : workers) {
-        worker.join();
+    try {
+        run_strip(0);
+    } catch (...) {
+        record_error(std::current_exception());
+    }
+    for (size_t i = 0; i < workerCount; ++i) {
+        if (workers[i].joinable()) {
+            workers[i].join();
+        }
+    }
+    if (firstError) {
+        std::rethrow_exception(firstError);
     }
 }
 
@@ -300,15 +354,17 @@ struct UnfilterStripWorkers::Impl
     uint32_t jobRows{ 0 };
     uint8_t* jobRaw{ nullptr };
     const uint8_t* jobPrevRow{ nullptr };
+    std::atomic<bool> abort{ false };
     std::atomic<size_t> finished{ 0 };
+    std::exception_ptr error;
 
     void run_strip(size_t k)
     {
         const size_t x0 = stripStart[k];
         const size_t width = stripStart[k + 1U] - x0;
-        wavefront_block_strip(k, x0, width, jobFiltered, stride, jobRows,
-                              jobRaw, rowBytes, bpp, jobPrevRow,
-                              progress.get());
+        (void)wavefront_block_strip(k, x0, width, jobFiltered, stride, jobRows,
+                                    jobRaw, rowBytes, bpp, jobPrevRow,
+                                    progress.get(), abort);
     }
 
     void worker_loop(size_t k)
@@ -335,8 +391,19 @@ struct UnfilterStripWorkers::Impl
             }
             const size_t x0 = stripStart[k];
             const size_t width = stripStart[k + 1U] - x0;
-            wavefront_block_strip(k, x0, width, filtered, stride, rows, raw,
-                                  rowBytes, bpp, prevRow, progress.get());
+            try {
+                (void)wavefront_block_strip(k, x0, width, filtered, stride,
+                                            rows, raw, rowBytes, bpp, prevRow,
+                                            progress.get(), abort);
+            } catch (...) {
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    if (!error) {
+                        error = std::current_exception();
+                    }
+                }
+                abort.store(true, std::memory_order_release);
+            }
             finished.fetch_add(1U, std::memory_order_acq_rel);
         }
     }
@@ -360,9 +427,18 @@ UnfilterStripWorkers::UnfilterStripWorkers(size_t strips,
     try {
         impl_->workers.reserve(impl_->strips - 1U);
         for (size_t k = 1; k < impl_->strips; ++k) {
-            impl_->workers.emplace_back([this, k]() {
-                impl_->worker_loop(k);
-            });
+            impl_->workers.push_back(spawn_worker([this, k]() {
+                try {
+                    impl_->worker_loop(k);
+                } catch (...) {
+                    std::lock_guard<std::mutex> lock(impl_->mutex);
+                    if (!impl_->error) {
+                        impl_->error = std::current_exception();
+                    }
+                    impl_->abort.store(true, std::memory_order_release);
+                    impl_->finished.fetch_add(1U, std::memory_order_acq_rel);
+                }
+            }));
         }
     } catch (...) {
         {
@@ -407,7 +483,7 @@ UnfilterStripWorkers::run(const uint8_t* filtered,
     }
     for (uint32_t r = 0; r < rows; ++r) {
         if (filtered[static_cast<size_t>(r) * impl.stride] > 4U) {
-            throw std::runtime_error("invalid PNG row filter");
+            pibp::raise(PIBP_INVALID_PNG, "invalid PNG row filter");
         }
     }
     {
@@ -416,11 +492,21 @@ UnfilterStripWorkers::run(const uint8_t* filtered,
         impl.jobRows = rows;
         impl.jobRaw = raw;
         impl.jobPrevRow = prevRow;
+        impl.error = nullptr;
+        impl.abort.store(false, std::memory_order_release);
         impl.finished.store(0, std::memory_order_relaxed);
         ++impl.generation;
     }
     impl.workCv.notify_all();
-    impl.run_strip(0);
+    try {
+        impl.run_strip(0);
+    } catch (...) {
+        std::lock_guard<std::mutex> lock(impl.mutex);
+        if (!impl.error) {
+            impl.error = std::current_exception();
+        }
+        impl.abort.store(true, std::memory_order_release);
+    }
     const size_t expected = impl.strips - 1U;
     unsigned spins = 0;
     while (impl.finished.load(std::memory_order_acquire) < expected) {
@@ -429,8 +515,16 @@ UnfilterStripWorkers::run(const uint8_t* filtered,
             std::this_thread::yield();
         }
     }
+    std::exception_ptr error;
+    {
+        std::lock_guard<std::mutex> lock(impl.mutex);
+        error = impl.error;
+    }
     for (size_t k = 0; k < impl.strips; ++k) {
         impl.progress[k].value.store(0, std::memory_order_relaxed);
+    }
+    if (error) {
+        std::rethrow_exception(error);
     }
 }
 }  // namespace pibp

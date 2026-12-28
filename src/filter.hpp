@@ -4,12 +4,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "common.hpp"
-
-// zlib's stream tag; <zlib.h> defines z_stream as this struct.
-struct z_stream_s;
 
 #if defined(__x86_64__) && !defined(PIBP_FORCE_SCALAR) \
     && (defined(__GNUC__) || defined(__clang__))
@@ -26,6 +24,7 @@ namespace pibp
 {
 struct Image;
 struct AnimationFrame;
+class StreamCompressor;
 
 struct RowGroup
 {
@@ -34,8 +33,15 @@ struct RowGroup
     size_t filteredSize{ 0 };
 };
 
+struct BruteFilterScratch;
+
 struct FilterScratch
 {
+    FilterScratch();
+    ~FilterScratch();
+    FilterScratch(const FilterScratch&) = delete;
+    FilterScratch& operator=(const FilterScratch&) = delete;
+
     // Allocate once per worker and reuse across row groups.  The generation
     // tags make the large tables valid without clearing them between rows.
     void prepare(size_t lineSize)
@@ -52,6 +58,9 @@ struct FilterScratch
     std::vector<uint64_t> lz_head;
     std::vector<uint32_t> packed;
     std::vector<uint16_t> seen16;
+    // Lazily allocated by the Brute strategy so its compressor and trial
+    // buffers are reused across row groups and Adam7 passes.
+    std::unique_ptr<BruteFilterScratch> brute;
     uint32_t lz_generation{ 0 };
     uint32_t generation{ 0 };
     uint16_t packed_generation{ 0 };
@@ -93,16 +102,16 @@ struct FilterPlan
     }
 };
 
-// Compress one filtered row group or trial segment with an initialized zlib
-// stream.  `last` selects Z_FINISH; otherwise Z_SYNC_FLUSH terminates the
-// segment.
-void compress_filtered_segment(z_stream_s& zs,
+// Compress one filtered row group or trial segment with an initialized
+// streaming compressor.  `last` selects finish; otherwise a sync-flush
+// boundary terminates the segment.
+void compress_filtered_segment(StreamCompressor& compressor,
                                const std::vector<uint8_t>& filtered,
                                bool last,
                                std::vector<uint8_t>& output);
 
 // Forward-filter one row of payload bytes with Paeth.  `dst` excludes the
-// filter-type byte, and `previous` points at the row above.
+// filter-type byte; `previous` must be non-null and points at the row above.
 void paeth_filter_row(uint8_t* dst,
                       const uint8_t* row,
                       const uint8_t* previous,
@@ -136,6 +145,7 @@ void filter_frame(const Image& image,
                   FilterScratch& scratch,
                   std::vector<uint8_t>& filtered);
 size_t frame_row_bytes(const Image& image, const AnimationFrame& frame);
+// Append one Adam7 pass's filtered rows to `filtered`.
 void filter_one_pass(const uint8_t* raw,
                      size_t rowBytes,
                      uint8_t bitDepth,

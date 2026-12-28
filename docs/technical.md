@@ -24,20 +24,21 @@ rectangle, delay, dispose, and blend metadata, and frame order are preserved.
 A small non-piBP, non-animated PNG whose input file, filtered scanlines, and
 raw raster fit within a 96 MiB combined budget, and whose input file is at most
 15/16 of the raw raster, buffers its complete IDAT stream, inflates it with
-libdeflate into an uninitialized filtered buffer, and unfilters it into the
-raster.  Non-interlaced images unfilter in place when there is one worker or
+the selected one-shot provider (libdeflate when enabled, otherwise ISA-L or
+zlib) into an uninitialized filtered buffer, and unfilters it into the raster.  Non-interlaced images unfilter in place when there is one worker or
 less than 4 MiB of raster data, and otherwise unfilter into a separate raster
 with the horizontal strip wavefront (up to eight strips) so source and
 destination do not overlap.  Interlaced images unfilter bounded Adam7 pass
 blocks through the same wavefront and scatter them into the progressive raster.
 Decoded raster storage is allocated without zero-fill and pre-faulted before
 worker writes.  This keeps peak RSS near the small-image target of about
-100 MiB while using libdeflate's complete-stream decoder; the zlib header,
-Adler-32, exact output size, and consumed input length are all checked.
-Stored or weakly compressed inputs, larger images, and APNG default streams
-fall back to streaming zlib-ng decode: non-piBP IDAT data is inflated and
-unfiltered incrementally as chunks arrive, holding a row block (at most 256 KiB
-plus one row) plus the current Adam7 pass buffer for interlaced input.  For
+100 MiB while using the complete-stream decoder; the zlib header, Adler-32,
+exact output size, and consumed input length are all checked.  Stored or
+weakly compressed inputs, larger images, and APNG default streams fall back to
+streaming decode through the selected streaming provider: non-piBP IDAT data
+is inflated and unfiltered incrementally as chunks arrive, holding a row block
+(at most 256 KiB plus one row) plus the current Adam7 pass buffer for
+interlaced input.  For
 large non-interlaced streams (at least 8 MiB filtered, more than one worker,
 and rows up to 4 MiB) two 2 MiB row blocks are double-buffered: the reader
 inflates the next block while a background thread unfilters the previous block
@@ -49,15 +50,19 @@ chunk-header scan is only used when a candidate is present or the IEND tail is
 malformed.  piBP input is buffered for parallel decoding and its IDAT/`piBP`
 buffers are released before APNG frames.  Parallel piBP decoding is delegated
 to the bundled single-header `include/pidb.h` library (compiled in
-`src/pidb_impl.cpp`): each validated piBP entry becomes a `pidb_block`, and
-pidb schedules the workers while an inflate callback uses libdeflate and
-unfilters each group.  See [`pidb-integration.md`](pidb-integration.md).
+`src/pidb_impl.cpp`): each validated piBP entry is translated directly into a
+`pidb_block` without an intermediate entry vector, and pidb schedules the
+workers while an inflate callback uses the selected one-shot decompression
+provider (libdeflate when enabled, otherwise ISA-L or zlib) and unfilters each
+group.
+See [`pidb-integration.md`](pidb-integration.md).
 
 APNG frames are independent zlib streams, so completed frames are decoded in
 parallel with the requested worker count.  Non-interlaced frames whose
-compressed data is at most 15/16 of the filtered raster use libdeflate in place:
-the filtered scanlines and final raster share one buffer.  Stored, weakly
-compressed, and interlaced frames use the streaming row decoder.  Frame
+compressed data is at most 15/16 of the filtered raster use the selected
+one-shot decoder (libdeflate when enabled, otherwise ISA-L or zlib) in place:
+the filtered scanlines and final raster share one buffer.  Stored, weakly compressed, and interlaced
+frames use the streaming row decoder.  Frame
 decoding uses bounded compressed-input and raw-buffer work budgets, and
 streamed input queues each frame when the next `fcTL` or `IEND` closes it.
 
@@ -157,7 +162,7 @@ concurrent runs:
 | image width / height | 1,000,000 pixels each |
 | raw pixel data | 512 MiB |
 | filtered scanline data | 512 MiB + 1 MiB filter bytes |
-| compressed IDAT data | 512 MiB |
+| compressed IDAT data | 516 MiB |
 | `piBP` target chunk size | 4 KiB–128 MiB |
 | buffered PNG decode budget | 96 MiB combined input file + raw + filtered |
 | input file | 1 GiB |
@@ -169,7 +174,7 @@ concurrent runs:
 | one APNG frame | 256 MiB raw |
 | APNG default image plus frames | 512 MiB raw |
 | parallel piBP decode buffers | 128 MiB total (one oversized group uses one group-sized buffer) |
-| encoder wave input | 128 MiB per wave (one reused wave buffer) |
+| encoder pipeline input | 128 MiB ring budget (an oversized one-row group falls back to one group-sized buffer) |
 
 Rows cannot be split across independent chunks.  A one-row group may therefore
 exceed the `-b` target and the 128 MiB block budget, up to the filtered scanline
@@ -180,11 +185,12 @@ or APNG frame data that would exceed the reader's limits.  `piBP` stores
 compressed and uncompressed group sizes as 32-bit fields; the writer checks
 both bounds before emitting metadata.  An APNG frame's compressed payload is
 accumulated across its `fdAT` chunks until the frame closes.  Payload bytes are
-read directly into the frame vector without a separate chunk staging buffer; a
-multi-chunk frame can still transiently hold the vector's old and new storage
-during capacity growth.  Discarded ancillary chunks (and payloads of
-rejected IEND or critical chunks) are CRC-checked and streamed without
-allocating a payload buffer.
+read directly into the frame vector without a separate chunk staging buffer;
+capacity grows geometrically up to the compressed-frame limit, so a multi-chunk
+frame can still transiently hold the vector's old and new storage during a
+growth step.  Discarded ancillary chunks (and payloads of rejected IEND or
+critical chunks) are CRC-checked and streamed without allocating a payload
+buffer.
 
 ## I/O and safety
 
@@ -198,16 +204,23 @@ allocating a payload buffer.
   concurrent modification.
 - The input file cannot be replaced by its own output.
 - Output is written to a unique same-directory file created with
-  `O_CREAT | O_EXCL`, synced, then atomically renamed into place.  On Windows
-  the replacement uses `MoveFileExW` with replace and write-through flags.
+  `O_CREAT | O_EXCL`.  Candidate files are flushed and closed; only the
+  selected candidate is synced and then atomically renamed into place (the
+  losing candidates are deleted without syncing).  On Windows the replacement
+  uses `MoveFileExW` with replace and write-through flags.
 - The parent directory is synced on POSIX after a successful rename; Windows
   relies on `MOVEFILE_WRITE_THROUGH` and does not separately sync the directory
   entry.
 - Temporary files are removed on handled failures.  A forced termination can
   still leave a same-directory temporary file behind.
-- The writer emits IDAT chunks in order from a bounded wave buffer (or the one
-  compressed chunk on the single-chunk path) and does not assemble the complete
-  output file in memory.
+- For file output, the writer emits IDAT chunks in order from a bounded
+  in-flight group ring (or the one compressed chunk on the single-chunk path)
+  through a 64 KiB stdio buffer and does not assemble the complete output file
+  in memory.  The memory-output API instead retains the completed encoded
+  image in a context-owned buffer.
+- PNG reads (file, memory, or callback) keep their 64 KiB read buffer on the
+  heap so library calls do not require a large caller/worker thread stack;
+  musl's default 128 KiB thread stacks are supported.
 - PNG CRCs and the zlib Adler-32 check detect corruption; they are not an
   authenticity or tamper-detection mechanism.
 
@@ -219,20 +232,34 @@ allocating a payload buffer.
 - APNG frames are decoded and re-encoded; frame metadata is preserved.
 - Experimental filter selectors still emit standard PNG filters; they only
   change how a row filter is chosen.
-- 8-bit truecolor images whose default image and APNG frames together use at
-  most 256 distinct RGBA colors are converted losslessly to indexed PNGs.  The
-  smallest palette bit depth that fits the color count is used, and
-  transparency becomes `tRNS` palette entries.  Images with more colors,
-  16-bit images, and existing indexed images keep their input format.
-  Quantization and general bit-depth reduction are not implemented.
-- Non-interlaced single-chunk/`--cutoff` encoding and APNG frame compression use libdeflate
-  raw DEFLATE; non-default APNG frames are filtered and compressed in parallel
+- When palette reduction is enabled (the CLI default; opt-in through
+  `pibp_set_palette_reduction()` in the library), 8-bit truecolor images whose
+  default image and APNG frames together use at most 256 distinct RGBA colors
+  are converted losslessly to indexed PNGs.  The smallest palette bit depth
+  that fits the color count is used, and transparency becomes `tRNS` palette
+  entries.  Images with more colors, 16-bit images, and existing indexed
+  images keep their input format.  Quantization and general bit-depth
+  reduction are not implemented.
+- In the default build (libdeflate enabled), non-interlaced single-chunk/
+  `--cutoff` encoding and APNG frame compression use the one-shot libdeflate
+  provider; non-default APNG frames are filtered and compressed in parallel
   with per-worker compressors while the writer emits `fcTL`/`fdAT` in order.
-  Small buffered PNG decodes and `piBP` chunks are decompressed with libdeflate
-  (`piBP` through the bundled `include/pidb.h` parallel engine), and
-  CRC-32/Adler-32 use libdeflate's checksum routines.  The independent chunk
-  encoder, `--interlace` single-stream encoding, and PNG decode when the
-  buffered decode path is not selected use zlib-ng's streaming API.
+  Small buffered PNG decodes and `piBP` chunks use the one-shot provider
+  (`piBP` through the bundled `include/pidb.h` parallel engine).  CRC-32 and
+  Adler-32 updates use the highest-priority available checksum provider
+  (libdeflate, ISA-L, the zlib-compatible provider, then the portable
+  fallback); Adler-32 combine uses the zlib-compatible provider when enabled,
+  otherwise the portable fallback.  The independent chunk encoder,
+  `--interlace` single-stream encoding, and PNG decode when the buffered
+  decode path is not selected use the selected streaming provider.  The zlib
+  provider is selectable at build time: zlib-ng 2.3.3 compatibility API
+  (default), upstream zlib 1.4 via FetchContent, or system zlib.  The optional
+  ISA-L provider adds streaming and one-shot DEFLATE plus CRC-32/Adler-32
+  updates at priority 75 (pibp levels 0..9 map to ISA-L levels 0..3).  In a
+  zlib-only build all one-shot and streaming DEFLATE/checksum paths use that
+  provider; in an ISA-L-only build ISA-L supplies one-shot, streaming, and
+  checksum update paths; libdeflate alone supports only backend-only builds
+  because it has no streaming compression/decompression operations.
 - Row unfiltering is split into `src/unfilter.cpp` (dispatch),
   `src/unfilter_parallel.cpp` (strip wavefront and persistent strip workers),
   `src/unfilter_scalar.cpp` (portable fallback), `src/unfilter_x86.cpp`, and
@@ -262,9 +289,12 @@ allocating a payload buffer.
   processed in parallel with the scalar tie order.  Other architectures and
   big-endian AArch64 use the scalar implementation.  All paths produce
   identical output, and `PIBP_FORCE_SCALAR` disables the hardware kernels.
-- libdeflate's compressor/decompressor and checksum CPU dispatch and zlib-ng's
-  function table are warmed on the main thread before worker threads start;
-  their dispatch globals are not safe for concurrent first use.
+- Enabled provider compressor/decompressor/checksum CPU dispatch state and
+  provider function tables (including the zlib-compatible and ISA-L dispatch
+  globals) are warmed on the main thread during backend initialization before
+  worker threads start; their dispatch globals are not safe for concurrent
+  first use.  Backend selection, priorities, and provider registration remain
+  private to the library.
 
 ## Limitations
 

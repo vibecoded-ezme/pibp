@@ -8,6 +8,7 @@ the output when installed.
 
 import os
 import random
+import re
 import shutil
 import struct
 import subprocess
@@ -491,6 +492,148 @@ def check_pibp(data, chunk_count):
             raise AssertionError("middle IDAT has unexpected length")
 
 
+def read_limit_constants():
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    path = os.path.join(root, "include", "common.hpp")
+    with open(path, "r", encoding="utf-8") as handle:
+        text = handle.read()
+    values = {}
+    pattern = re.compile(
+        r"constexpr\s+(?:uint\d+_t|size_t)\s+"
+        r"(MAX_[A-Z0-9_]+)\s*=\s*([^;]+);")
+    for name, expression in pattern.findall(text):
+        for known, value in values.items():
+            expression = re.sub(r"\b" + re.escape(known) + r"\b",
+                                str(value), expression)
+        expression = expression.replace("'", "")
+        expression = re.sub(
+            r"\b(0x[0-9A-Fa-f]+|\d+)(?:ULL|UL|LL|U|L)\b",
+            r"\1", expression)
+        if not re.fullmatch(r"[0-9A-Fa-fxX+\-*/()\s]+", expression):
+            raise AssertionError(
+                f"unsupported limit expression for {name}: {expression}")
+        values[name] = int(eval(expression, {"__builtins__": {}}, {}))
+    required = (
+        "MAX_IMAGE_DIMENSION",
+        "MAX_RAW_BYTES",
+        "MAX_FILTERED_BYTES",
+        "MAX_BUFFERED_DECODE_BYTES",
+        "MAX_COMPRESSED_BYTES",
+        "MAX_APNG_FRAME_BYTES",
+        "MAX_APNG_COMPRESSED_BYTES",
+        "MAX_INPUT_BYTES",
+        "MAX_ANCILLARY_BYTES",
+        "MAX_ANCILLARY_CHUNK",
+        "MAX_PNG_CHUNKS",
+        "MAX_PIBP_ENTRIES",
+        "MAX_ANIMATION_FRAMES",
+    )
+    missing = [name for name in required if name not in values]
+    if missing:
+        raise AssertionError(
+            "missing limit constants: " + ", ".join(missing))
+    return root, values
+
+
+def check_documented_limits(check):
+    root, limits = read_limit_constants()
+    mib = 1024 * 1024
+    gib = 1024 * mib
+
+    def mib_text(value):
+        if value % mib:
+            raise AssertionError(f"{value} is not a whole number of MiB")
+        return f"{value // mib} MiB"
+
+    def gib_text(value):
+        if value % gib:
+            raise AssertionError(f"{value} is not a whole number of GiB")
+        return f"{value // gib} GiB"
+
+    raw = limits["MAX_RAW_BYTES"]
+    filtered_extra = limits["MAX_FILTERED_BYTES"] - raw
+    if filtered_extra <= 0:
+        raise AssertionError("filtered limit must exceed raw limit")
+    header = [
+        f"image width and height at most "
+        f"{limits['MAX_IMAGE_DIMENSION']:,} pixels each",
+        f"{mib_text(raw)} raw pixel data",
+        f"{mib_text(raw)} + {mib_text(filtered_extra)} filtered data",
+        f"{gib_text(limits['MAX_INPUT_BYTES'])} input",
+        f"{mib_text(limits['MAX_COMPRESSED_BYTES'])} compressed IDAT data",
+        f"{mib_text(limits['MAX_ANCILLARY_BYTES'])} ancillary metadata total "
+        f"and {mib_text(limits['MAX_ANCILLARY_CHUNK'])} per chunk",
+        f"{limits['MAX_PNG_CHUNKS']:,} PNG chunks",
+        f"{limits['MAX_PIBP_ENTRIES']:,} piBP entries",
+        f"{limits['MAX_ANIMATION_FRAMES']:,} APNG frames",
+        f"{mib_text(limits['MAX_APNG_FRAME_BYTES'])} raw per APNG frame",
+        f"{mib_text(raw)} raw for default image plus frames",
+        f"{mib_text(limits['MAX_APNG_COMPRESSED_BYTES'])} compressed APNG "
+        f"frame data total",
+        f"{mib_text(limits['MAX_BUFFERED_DECODE_BYTES'])} combined "
+        f"buffered-decode budget",
+    ]
+    api = [
+        f"Image width/height: {limits['MAX_IMAGE_DIMENSION']:,} pixels each",
+        f"Raw pixel data: {mib_text(raw)}",
+        f"Filtered scanline data: {mib_text(raw)} + "
+        f"{mib_text(filtered_extra)} filter bytes",
+        f"Input: {gib_text(limits['MAX_INPUT_BYTES'])}",
+        f"Compressed IDAT data: {mib_text(limits['MAX_COMPRESSED_BYTES'])}",
+        f"Ancillary metadata: {mib_text(limits['MAX_ANCILLARY_BYTES'])} total, "
+        f"{mib_text(limits['MAX_ANCILLARY_CHUNK'])} per chunk",
+        f"PNG chunks: {limits['MAX_PNG_CHUNKS']:,}",
+        f"`piBP` entries: {limits['MAX_PIBP_ENTRIES']:,}",
+        f"APNG frames: {limits['MAX_ANIMATION_FRAMES']:,}",
+        f"Raw APNG frame: {mib_text(limits['MAX_APNG_FRAME_BYTES'])}",
+        f"APNG default image plus frames: {mib_text(raw)} raw",
+        f"Compressed APNG frame data: "
+        f"{mib_text(limits['MAX_APNG_COMPRESSED_BYTES'])} total",
+        f"Buffered PNG decode: "
+        f"{mib_text(limits['MAX_BUFFERED_DECODE_BYTES'])} combined input + "
+        f"raw + filtered budget",
+    ]
+    technical = [
+        f"| image width / height | "
+        f"{limits['MAX_IMAGE_DIMENSION']:,} pixels each |",
+        f"| raw pixel data | {mib_text(raw)} |",
+        f"| filtered scanline data | {mib_text(raw)} + "
+        f"{mib_text(filtered_extra)} filter bytes |",
+        f"| compressed IDAT data | "
+        f"{mib_text(limits['MAX_COMPRESSED_BYTES'])} |",
+        f"| buffered PNG decode budget | "
+        f"{mib_text(limits['MAX_BUFFERED_DECODE_BYTES'])} combined input "
+        f"file + raw + filtered |",
+        f"| input file | {gib_text(limits['MAX_INPUT_BYTES'])} |",
+        f"| ancillary metadata (excluding `fdAT`) | "
+        f"{mib_text(limits['MAX_ANCILLARY_BYTES'])} total, "
+        f"{mib_text(limits['MAX_ANCILLARY_CHUNK'])} each |",
+        f"| compressed APNG frame data | "
+        f"{mib_text(limits['MAX_APNG_COMPRESSED_BYTES'])} per frame, "
+        f"{mib_text(limits['MAX_APNG_COMPRESSED_BYTES'])} total |",
+        f"| PNG chunks | {limits['MAX_PNG_CHUNKS']:,} |",
+        f"| `piBP` entries | {limits['MAX_PIBP_ENTRIES']:,} |",
+        f"| APNG frames | {limits['MAX_ANIMATION_FRAMES']:,} |",
+        f"| one APNG frame | "
+        f"{mib_text(limits['MAX_APNG_FRAME_BYTES'])} raw |",
+        f"| APNG default image plus frames | {mib_text(raw)} raw |",
+    ]
+    checks = (
+        (os.path.join(root, "include", "pibp.h"), header),
+        (os.path.join(root, "docs", "api.md"), api),
+        (os.path.join(root, "docs", "technical.md"), technical),
+    )
+    for path, fragments in checks:
+        with open(path, "r", encoding="utf-8") as handle:
+            text = handle.read()
+        if path.endswith(".h"):
+            text = re.sub(r"(?m)^\s*\*[ \t]*", "", text)
+        normalized = " ".join(text.split())
+        for fragment in fragments:
+            check(fragment in normalized,
+                  f"{os.path.relpath(path, root)} documents limit: {fragment}")
+
+
 def main():
     if len(sys.argv) != 2:
         print("usage: integration.py /path/to/pibp", file=sys.stderr)
@@ -509,6 +652,8 @@ def main():
             print(f"FAIL: {message}")
 
     try:
+        check_documented_limits(check)
+
         def rgb_row(y, width):
             row = bytearray()
             for x in range(width):
@@ -1465,6 +1610,8 @@ def main():
         too_many = ",".join("0" for _ in range(15))
         run(binary, ["--filter", too_many, "-f", rgb_path,
                      os.path.join(work, "filter-too-many.png")], expect=2)
+        run(binary, ["--filter", "0,auto", "-f", rgb_path,
+                     os.path.join(work, "filter-auto-mixed.png")], expect=2)
 
         # Several filters are all encoded and the smallest output wins.
         search_path = os.path.join(work, "search.png")
@@ -1866,6 +2013,7 @@ def main():
                 ["-l", "10"],
                 ["-l", "+6"],
                 ["-p", "-1"],
+                ["-p", "65"],
                 ["-p", "2x"]):
             run(binary, numeric_args + ["-f", rgb_path, bounds_out], expect=2)
         for numeric_args in (
@@ -1873,7 +2021,7 @@ def main():
                 ["-b", "131072"],
                 ["--cutoff", "0"],
                 ["--cutoff", "131072"],
-                ["-p", "65"],
+                ["-p", "64"],
                 ["-l", "0"],
                 ["-l", "9"]):
             run(binary, numeric_args + ["-f", rgb_path, bounds_out])

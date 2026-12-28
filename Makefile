@@ -10,14 +10,15 @@
 #   make install-musl    install the musl build
 #   make install-musl-clang  install the clang musl build
 #   make test            run the integration test suite
+#   make test-api        run the public API tests
 #   make clean           remove build outputs
 #   make distclean       remove the build directories
 #   make help            show this help
 #
 # Variables: V, O, JOBS, BUILD_TYPE, DESTDIR, PREFIX, TOOLCHAIN,
 #            CROSS_COMPILE, ZIG, CLANG, CLANGXX, MUSL_CROSS, MUSL_TRIPLE,
-#            STATIC, NATIVE, LTO, MIMALLOC, MUSL_MIMALLOC, FORCE_SCALAR,
-#            CMAKE_FLAGS_EXTRA.
+#            STATIC, SHARED, NATIVE, LTO, MIMALLOC, MUSL_MIMALLOC,
+#            FORCE_SCALAR, CMAKE_FLAGS_EXTRA.
 
 V ?= 0
 ifeq ($(V),1)
@@ -48,6 +49,7 @@ MUSL_TRIPLE ?= x86_64-linux-musl
 export ZIG
 
 STATIC ?= 0
+SHARED ?= 1
 NATIVE ?= 0
 LTO ?= 0
 MIMALLOC ?= 0
@@ -70,6 +72,11 @@ CMAKE_FLAGS += -DPIBP_STATIC=ON
 else
 CMAKE_FLAGS += -DPIBP_STATIC=OFF
 endif
+ifeq ($(SHARED),1)
+CMAKE_FLAGS += -DPIBP_BUILD_SHARED=ON
+else
+CMAKE_FLAGS += -DPIBP_BUILD_SHARED=OFF
+endif
 ifeq ($(NATIVE),1)
 CMAKE_FLAGS += -DPIBP_NATIVE=ON
 else
@@ -91,7 +98,7 @@ else
 CMAKE_FLAGS += -DPIBP_FORCE_SCALAR=OFF
 endif
 
-.PHONY: all config configure install musl musl-clang install-musl install-musl-clang test clean distclean help
+.PHONY: all config configure install musl musl-clang install-musl install-musl-clang test test-api clean distclean help
 
 all: config
 	@printf '  BUILD   %s\n' "$(BUILD_DIR)"
@@ -143,6 +150,10 @@ test: all
 	@printf '  TEST    %s\n' "$(BUILD_DIR)/pibp"
 	$(Q)python3 tests/integration.py "$(BUILD_DIR)/pibp"
 
+test-api: all
+	@printf '  TEST-API %s\n' "$(BUILD_DIR)"
+	$(Q)cmake --build "$(BUILD_DIR)" --target pibp_test_api -j "$(JOBS)"
+
 clean:
 	@printf '  CLEAN   %s\n' "$(BUILD_DIR)"
 	$(Q)if [ -d "$(BUILD_DIR)" ]; then \
@@ -167,6 +178,7 @@ help:
 	@printf '  %-20s %s\n' 'install-musl' 'Install the musl build'
 	@printf '  %-20s %s\n' 'install-musl-clang' 'Install the clang musl build'
 	@printf '  %-20s %s\n' 'test' 'Run the integration test suite'
+	@printf '  %-20s %s\n' 'test-api' 'Run the public API tests'
 	@printf '  %-20s %s\n' 'clean' 'Remove build outputs'
 	@printf '  %-20s %s\n' 'distclean' 'Remove the build directories'
 	@printf '  %-20s %s\n' 'help' 'Show this help'
@@ -188,6 +200,7 @@ help:
 	@printf '  %-20s %s [%s]\n' 'MUSL_CROSS' 'musl C++ cross toolchain root (clang)' '$(if $(MUSL_CROSS),$(MUSL_CROSS),(none))'
 	@printf '  %-20s %s [%s]\n' 'MUSL_TRIPLE' 'musl target triple (clang)' '$(MUSL_TRIPLE)'
 	@printf '  %-20s %s [%s]\n' 'STATIC' 'Fully static executable (1/0)' '$(STATIC)'
+	@printf '  %-20s %s [%s]\n' 'SHARED' 'Build shared libpibp (1/0)' '$(SHARED)'
 	@printf '  %-20s %s [%s]\n' 'NATIVE' 'Build with -march=native (1/0)' '$(NATIVE)'
 	@printf '  %-20s %s [%s]\n' 'LTO' 'Link-time optimization (1/0)' '$(LTO)'
 	@printf '  %-20s %s [%s]\n' 'MIMALLOC' 'Use mimalloc as the allocator (1/0)' '$(MIMALLOC)'
@@ -206,3 +219,4 @@ help:
 	@echo '  make musl-clang MUSL_CROSS=/path/to/x86_64-linux-musl-cross'
 	@echo '  make install DESTDIR=/tmp/stage PREFIX=/usr'
 	@echo '  make test'
+	@echo '  make test-api'

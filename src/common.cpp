@@ -1,22 +1,31 @@
 #include "common.hpp"
-#include "codec.hpp"
+#include "deflate_ops.hpp"
+#include "internal_error.hpp"
+#include "worker.hpp"
 
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <new>
+#include <stdexcept>
+#include <system_error>
 #include <thread>
-
-#include <libdeflate.h>
-#include <zlib.h>
+#ifdef PIBP_TEST_HOOKS
+#include <atomic>
+#include <mutex>
+#endif
 
 namespace pibp
 {
 size_t
 thread_count(size_t requested)
 {
-    const size_t hardware = std::max<size_t>(1, std::thread::hardware_concurrency());
-    const size_t value = requested == 0 ? hardware : requested;
-    return std::min(MAX_THREADS, std::max<size_t>(1, value));
+    if (requested == 0) {
+        const size_t hardware =
+            std::max<size_t>(1, std::thread::hardware_concurrency());
+        return std::min(MAX_THREADS, hardware);
+    }
+    return std::min(MAX_THREADS, std::max<size_t>(1, requested));
 }
 
 uint32_t
@@ -25,37 +34,21 @@ crc32_bytes(uint32_t crc, const void* data, size_t size)
     if (size == 0) {
         return crc;
     }
-    return libdeflate_crc32(crc, data, size);
+    return checksum_crc32(crc, data, size);
 }
 
 void
 initialize_backends()
 {
     static const bool initialized = [] {
-        const uint8_t sample = 0;
-        (void)libdeflate_adler32(1, &sample, 1);
-        (void)libdeflate_crc32(0, &sample, 1);
-        {
-            RawDecompressor decompressor;
-            const uint8_t emptyStream[] = { 0x03, 0x00 };
-            uint8_t output = 0;
-            (void)decompressor.decompress(emptyStream, sizeof(emptyStream),
-                                          &output, 0);
-        }
-        {
-            RawCompressor compressor(6);
-            std::vector<uint8_t> output;
-            const uint8_t compressorInput[] = { 0 };
-            compressor.compress(compressorInput, sizeof(compressorInput),
-                                output);
-        }
-        // zlib-ng initializes its function table on the first deflate/inflate
-        // init call.  Do that once before workers can race on it.
-        z_stream stream{};
-        if (deflateInit2(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -15, 8,
-                         Z_DEFAULT_STRATEGY) == Z_OK) {
-            deflateEnd(&stream);
-        }
+        // initialize() marks providers whose init_once fails unavailable and
+        // returns the first failure.  Continue with the providers that are
+        // ready; a later request for an unavailable operation reports the
+        // missing operation through selection.
+        (void)deflate::initialize();
+        // Resolve checksum operations before any worker threads start.
+        (void)checksum_crc32(0, nullptr, 0);
+        (void)checksum_adler32(1, nullptr, 0);
         return true;
     }();
     (void)initialized;
@@ -70,26 +63,73 @@ write_all(FILE* file, const void* data, size_t size)
         const size_t written = std::fwrite(bytes, 1, size, file);
         if (written == 0) {
             if (errno != 0) {
-                throw std::runtime_error(std::string("write failed: ")
+                raise(PIBP_IO_ERROR, std::string("write failed: ")
                                          + std::strerror(errno));
             }
-            throw std::runtime_error("write failed");
+            raise(PIBP_IO_ERROR, "write failed");
         }
         bytes += written;
         size -= written;
     }
 }
 
-std::string
-format_size(uint64_t bytes)
+#ifdef PIBP_TEST_HOOKS
+namespace test
 {
-    if ((bytes >= (1ULL << 20)) && (bytes % (1ULL << 20)) == 0) {
-        return std::to_string(bytes >> 20) + " MiB";
-    }
-    if ((bytes >= 1024) && (bytes % 1024) == 0) {
-        return std::to_string(bytes >> 10) + " KiB";
-    }
-    return std::to_string(bytes) + " B";
+static std::mutex g_worker_failure_mutex;
+static int g_worker_failure_after = -1;
+static bool g_worker_allocation_failure = false;
+static int g_worker_failure_starts = 0;
+static int g_worker_start_count = 0;
+
+void
+configure_worker_failure(int fail_after, bool allocation_failure)
+{
+    std::lock_guard<std::mutex> lock(g_worker_failure_mutex);
+    g_worker_failure_after = fail_after;
+    g_worker_allocation_failure = allocation_failure;
+    g_worker_failure_starts = 0;
 }
+
+void
+reset_worker_failure()
+{
+    std::lock_guard<std::mutex> lock(g_worker_failure_mutex);
+    g_worker_failure_after = -1;
+    g_worker_allocation_failure = false;
+    g_worker_failure_starts = 0;
+}
+
+int
+worker_start_count()
+{
+    std::lock_guard<std::mutex> lock(g_worker_failure_mutex);
+    return g_worker_start_count;
+}
+}  // namespace test
+
+namespace detail
+{
+void
+check_test_worker_start()
+{
+    std::lock_guard<std::mutex> lock(test::g_worker_failure_mutex);
+    if (test::g_worker_failure_after < 0) {
+        ++test::g_worker_start_count;
+        return;
+    }
+    if (test::g_worker_failure_starts >= test::g_worker_failure_after) {
+        if (test::g_worker_allocation_failure) {
+            throw std::bad_alloc();
+        }
+        throw std::system_error(
+            std::make_error_code(std::errc::resource_unavailable_try_again),
+            "cannot start worker thread");
+    }
+    ++test::g_worker_failure_starts;
+    ++test::g_worker_start_count;
+}
+}  // namespace detail
+#endif
 
 }  // namespace pibp

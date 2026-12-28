@@ -69,7 +69,10 @@ Rejected names (`zerocount`, `meansquare`, `tripleentropy`, `minmax`,
 | 12 | `lz77` | bytes covered by approximate LZ77 matches | maximum | O(5n) | shipped |
 | 13 | `lz77entropy` | entropy cost of literal/length and distance symbols | minimum | O(5n) | shipped |
 
-`S(histogram) = sum ilog2i(count)` over non-empty bins.  For `medianabs`, an
+`S(histogram) = sum ilog2i(count)` over non-empty bins.  For `conditionalentropy`,
+`S(pairs)` counts every adjacent bigram in the filtered row and `S(bytes)`
+counts each pair's left byte (the `X` marginal), matching `H(Y|X)`.  For
+`medianabs`, an
 odd row is scored as twice the middle value; an even row is scored as the sum
 of the two middle values, so the comparison is exact without fractions.
 
@@ -224,8 +227,8 @@ Percent above the per-image best existing strategy, summed per category.
   `lz77entropy` is the exception: in these 0.3.0 measurements it is 0.037%
   below the per-image oracle on the 13-image suite and 0.237% above it on the
   298-file sample, where it is better than `brute` at lower CPU.  On the
-  current 0.7.3 569-file sample, `brute` is slightly closer to the oracle
-  (+0.674%) than `lz77entropy` (+0.753%), while `lz77entropy` remains closest
+  current 0.8.0 593-file sample, `brute` is slightly closer to the oracle
+  (+0.388%) than `lz77entropy` (+0.827%), while `lz77entropy` remains closest
   on the 13-image suite (+0.024%); see developer benchmarks.
 - A second round of `lz77entropy` refinements (joint length/distance entropy,
   fixed and approximate dynamic Huffman costs, block entropy, match-length

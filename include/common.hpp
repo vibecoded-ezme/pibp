@@ -23,33 +23,10 @@ namespace fs = std::filesystem;
 class RawBuffer
 {
 public:
-    using value_type = uint8_t;
-
     RawBuffer() noexcept = default;
-    explicit RawBuffer(size_t size)
-    {
-        resize(size);
-    }
     ~RawBuffer()
     {
         delete[] data_;
-    }
-    RawBuffer(const RawBuffer& other)
-    {
-        if (other.size_ != 0) {
-            resize(other.size_);
-            std::memcpy(data_, other.data_, other.size_);
-        }
-    }
-    RawBuffer& operator=(const RawBuffer& other)
-    {
-        if (this != &other) {
-            resize(other.size_);
-            if (size_ != 0) {
-                std::memcpy(data_, other.data_, other.size_);
-            }
-        }
-        return *this;
     }
     RawBuffer(RawBuffer&& other) noexcept
         : data_(other.data_), size_(other.size_), capacity_(other.capacity_)
@@ -71,39 +48,15 @@ public:
         }
         return *this;
     }
-    // Compatibility with callers that construct an image from a vector.
-    RawBuffer& operator=(const std::vector<uint8_t>& other)
-    {
-        resize(other.size());
-        if (size_ != 0) {
-            std::memcpy(data_, other.data(), size_);
-        }
-        return *this;
-    }
-    RawBuffer& operator=(std::vector<uint8_t>&& other)
-    {
-        resize(other.size());
-        if (size_ != 0) {
-            std::memcpy(data_, other.data(), size_);
-        }
-        return *this;
-    }
 
     uint8_t* data() noexcept { return data_; }
     const uint8_t* data() const noexcept { return data_; }
     size_t size() const noexcept { return size_; }
+    size_t capacity() const noexcept { return capacity_; }
     bool empty() const noexcept { return size_ == 0; }
-    uint8_t& operator[](size_t index) noexcept { return data_[index]; }
     const uint8_t& operator[](size_t index) const noexcept
     {
         return data_[index];
-    }
-    uint8_t* begin() noexcept { return data_; }
-    uint8_t* end() noexcept { return data_ != nullptr ? data_ + size_ : data_; }
-    const uint8_t* begin() const noexcept { return data_; }
-    const uint8_t* end() const noexcept
-    {
-        return data_ != nullptr ? data_ + size_ : data_;
     }
 
     // Leaves newly added bytes uninitialised.
@@ -187,7 +140,8 @@ constexpr uint64_t MAX_FILTERED_BYTES = MAX_RAW_BYTES + 1024ULL * 1024;
 // stream, filtered raster and raw raster fit in this budget; this keeps peak
 // RSS below roughly 100 MiB while using libdeflate for small images.
 constexpr uint64_t MAX_BUFFERED_DECODE_BYTES = 96ULL * 1024 * 1024;
-constexpr uint64_t MAX_COMPRESSED_BYTES = 512ULL * 1024 * 1024;
+constexpr uint64_t MAX_COMPRESSED_BYTES =
+    MAX_RAW_BYTES + 4ULL * 1024 * 1024;
 constexpr uint64_t MAX_APNG_FRAME_BYTES = 256ULL * 1024 * 1024;
 // Total compressed bytes accepted across all APNG frames.  This is separate
 // from the per-frame compressed-data limit and from the raw-pixel budget.
@@ -231,6 +185,42 @@ png_valid_depth(uint8_t colorType, uint8_t bitDepth)
         case 6: return bitDepth == 8 || bitDepth == 16;
         default: return false;
     }
+}
+
+// Validate a grayscale or truecolor tRNS chunk payload.  The sample value(s)
+// are stored as 16-bit big-endian integers and must fit the image bit depth.
+inline bool
+png_valid_trns(uint8_t colorType, uint8_t bitDepth,
+               const uint8_t* data, size_t size)
+{
+    if (data == nullptr) {
+        return false;
+    }
+    if (colorType == 0) {
+        if (size != 2) {
+            return false;
+        }
+        const uint32_t value =
+            (static_cast<uint32_t>(data[0]) << 8U) | data[1];
+        const uint32_t maximum =
+            bitDepth >= 16 ? 0xFFFFU : ((1U << bitDepth) - 1U);
+        return value <= maximum;
+    }
+    if (colorType == 2) {
+        if (size != 6) {
+            return false;
+        }
+        const uint32_t maximum = bitDepth >= 16 ? 0xFFFFU : 0xFFU;
+        for (size_t i = 0; i < 6; i += 2) {
+            const uint32_t value =
+                (static_cast<uint32_t>(data[i]) << 8U) | data[i + 1];
+            if (value > maximum) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
 }
 
 // Geometry of one Adam7 pass.
@@ -308,7 +298,7 @@ store_be64(uint8_t* p, uint64_t v)
     store_be32(p + 4, static_cast<uint32_t>(v));
 }
 
-// PNG uses the standard CRC-32 polynomial, identical to zlib's crc32().
+// PNG uses the standard CRC-32 polynomial.
 uint32_t crc32_bytes(uint32_t crc, const void* data, size_t size);
 
 // Run the compression backends' one-time CPU/function dispatch on the calling
@@ -317,7 +307,5 @@ uint32_t crc32_bytes(uint32_t crc, const void* data, size_t size);
 void initialize_backends();
 
 void write_all(FILE* file, const void* data, size_t size);
-
-std::string format_size(uint64_t bytes);
 
 }  // namespace pibp

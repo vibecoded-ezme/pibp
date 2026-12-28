@@ -7,8 +7,18 @@ files also carry a private `piBP` chunk so a later run can decode those chunks
 in parallel.
 
 - Parallel encoding with independent IDAT chunks.
-- libdeflate for non-interlaced single-chunk encoding, APNG frames, small
-  buffered PNG decode, `piBP` block decoding, and checksums.
+- Configurable zlib-compatible streaming provider: zlib-ng 2.3.3
+  (compatibility API) by default, or upstream zlib 1.4 via FetchContent or
+  system zlib.
+- Optional libdeflate 1.26 provider, enabled by default, for complete raw
+  DEFLATE streams, small buffered PNG decode, `piBP` block decoding, and
+  checksums.  Backend selection is internal; libdeflate alone can build the
+  backend-only layer, while full PNG/APNG builds require a streaming provider
+  (zlib-compatible or ISA-L).
+- Optional ISA-L 2.32.1 provider (`-DPIBP_DEFLATE_ISAL=ON`; disabled by
+  default, supported on x86-64/AArch64/RISC-V 64/ppc64le) for streaming and
+  one-shot DEFLATE plus CRC-32/Adler-32 updates; pibp levels 0..9 map to
+  ISA-L levels 0..3.
 - Standard zlib stream; any PNG decoder can read the output.
 - Parallel `piBP` decoding for files produced by `pibp`, using the bundled
   single-header `pidb.h` engine (`include/pidb.h`, `src/pidb_impl.cpp`).
@@ -29,8 +39,8 @@ palette bit depth that fits.  Pixels are not quantized; run a tool such as
 
 ## Quick start
 
-Requirements: CMake ≥ 3.17, a C++17 compiler, pthreads, and git.  Python 3 is
-needed for the tests.
+Requirements: CMake ≥ 3.17, C and C++17 compilers, pthreads, and git.  Python 3
+is needed for the tests.
 
 ```bash
 make
@@ -44,7 +54,7 @@ make install PREFIX=$HOME/.local
 ```
 
 Static glibc, musl with Zig or clang, mimalloc, sanitizers, cross-builds, and
-the libdeflate/zlib-ng compression backends are covered in the
+the configurable zlib/libdeflate/ISA-L provider options are covered in the
 [build guide](docs/build.md).
 
 ## Usage
@@ -64,7 +74,7 @@ Options:
 -b N           Target uncompressed chunk size in KiB (default 128,
                4..131072; alias --block-size)
 -p N           Worker threads for encoding and decoding
-               (0 = all logical CPUs, max 64, default; alias --threads)
+               (0 = all logical CPUs, or 1..64; default 0; alias --threads)
 -l N           Compression level 0..9 (default 6; alias --level)
 -0..-9         Shorthand for -l 0..9
 -o FILE        Output path (alternative to positional OUTPUT)
@@ -103,7 +113,8 @@ candidate fully and keeps the smallest output, so it is never worse than the
 best listed candidate.  `all` means `0-13`.  Two shorter presets are available:
 `fast` is `0,13` (None and LZ77Entropy) and `good` is `0,8,9,13` (None, BigEnt,
 Brute, and LZ77Entropy).  `auto` remains the default: it samples the six fast
-strategies instead of fully encoding every candidate.  `--cutoff` controls when
+strategies instead of fully encoding every candidate, and it must be used alone
+rather than combined with other candidates in a list.  `--cutoff` controls when
 the encoder uses one chunk instead of the parallel path.
 
 The extra strategies are numbered 10 `runlength`, 11 `conditionalentropy`,
@@ -166,6 +177,8 @@ not committed.  `include/pidb.h` is bundled in the source tree for parallel
 
 ## Documentation
 
+- [C API guide](docs/api.md): context/info ownership, read/write workflows,
+  configuration defaults, limits, I/O, threading, and error handling.
 - [Build guide](docs/build.md): requirements, CMake options, install, static
   glibc, musl with Zig or clang, mimalloc, tests, and dependencies.
 - [Design](docs/design.md): pipeline, independent chunks, filter selection,

@@ -1,4 +1,5 @@
 #include "unfilter.hpp"
+#include "internal_error.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -119,7 +120,7 @@ unfilter_row_strip_scalar_impl(uint8_t filter,
             }
             return;
         default:
-            throw std::runtime_error("invalid PNG row filter");
+            pibp::raise(PIBP_INVALID_PNG, "invalid PNG row filter");
     }
 }
 
@@ -198,18 +199,6 @@ unfilter_row_strip_scalar(uint8_t filter,
                           const uint8_t* upLeft)
 {
     dispatch_row_strip_scalar(filter, src, prev, dst, size, bpp, left, upLeft);
-}
-
-void
-unfilter_row_scalar(uint8_t filter,
-                    const uint8_t* src,
-                    const uint8_t* prev,
-                    size_t rowBytes,
-                    uint8_t* dst,
-                    size_t bpp)
-{
-    dispatch_row_strip_scalar(filter, src, prev, dst, rowBytes, bpp, nullptr,
-                              nullptr);
 }
 
 void
