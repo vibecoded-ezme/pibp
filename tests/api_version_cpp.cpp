@@ -6,11 +6,18 @@
 
 static_assert(PIBP_VERSION_MAJOR == 0, "major version");
 static_assert(PIBP_VERSION_MINOR == 8, "minor version");
-static_assert(PIBP_VERSION_PATCH == 0, "patch version");
+static_assert(PIBP_VERSION_PATCH == 1, "patch version");
 static_assert(PIBP_API_VERSION == 1, "API version");
 static_assert(std::is_same<decltype(pibp_get_version_string()),
                            const char *>::value,
               "C linkage declaration");
+static_assert(std::is_same<decltype(pibp_get_api_version()),
+                           uint32_t>::value,
+              "API version getter declaration");
+static_assert(PIBP_API_VERSION_ENCODE(1, 0, 0) == 1, "API encoding");
+static_assert(PIBP_API_VERSION_MAJOR(PIBP_API_VERSION) == 1, "API major");
+static_assert(PIBP_API_VERSION_MINOR(PIBP_API_VERSION) == 0, "API minor");
+static_assert(PIBP_API_VERSION_PATCH(PIBP_API_VERSION) == 0, "API patch");
 static_assert(PIBP_OK == 0 && PIBP_ERROR == 1
                   && PIBP_INVALID_ARGUMENT == 2
                   && PIBP_INVALID_PNG == 3
@@ -26,8 +33,10 @@ static_assert(PIBP_CHUNK_DEFAULT == 0 && PIBP_CHUNK_STRIP_SAFE == 1
 int
 main()
 {
-    assert(std::strcmp(PIBP_VERSION_STRING, "0.8.0") == 0);
+    assert(std::strcmp(PIBP_VERSION_STRING, "0.8.1") == 0);
     assert(std::strcmp(PIBP_VERSION_STRING, pibp_get_version_string()) == 0);
+    assert(pibp_get_api_version() == PIBP_API_VERSION);
+    assert(pibp_get_api_version() == PIBP_API_VERSION_ENCODE(1, 0, 0));
     pibp_structp context = pibp_create_read_struct();
     assert(context != nullptr);
     pibp_infop info = pibp_create_info_struct(context);

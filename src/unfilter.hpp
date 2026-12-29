@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <memory>
 
+#include "allocator.hpp"
+
 #if defined(__x86_64__) && !defined(PIBP_FORCE_SCALAR) \
     && (defined(__GNUC__) || defined(__clang__))
 #define PIBP_UNFILTER_X86 1
@@ -132,6 +134,6 @@ public:
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    pibp::UniquePtr<Impl> impl_;
 };
 }  // namespace pibp

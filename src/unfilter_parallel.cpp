@@ -14,6 +14,7 @@
 #include <thread>
 #include <vector>
 
+#include "allocator.hpp"
 namespace pibp
 {
 namespace
@@ -210,7 +211,7 @@ unfilter_rows_parallel(const uint8_t* filtered,
     }
 
     // Snapshot an external previous row if writing `raw` could overwrite it.
-    std::vector<uint8_t> prevCopy;
+    pibp::Vector<uint8_t> prevCopy;
     if (prevRow != nullptr
         && ranges_overlap(prevRow, rowBytes, raw,
                           static_cast<size_t>(rawBytes))) {
@@ -227,9 +228,9 @@ unfilter_rows_parallel(const uint8_t* filtered,
         }
     }
 
-    std::unique_ptr<uint8_t[]> scratch;
+    pibp::UniqueArray<uint8_t> scratch;
     if (staged) {
-        scratch.reset(new uint8_t[blockRows * stride]);
+        scratch = pibp::make_array_unique<uint8_t>(blockRows * stride);
     }
 
     std::array<ProgressFlag, MAX_STRIPS> progress;
@@ -344,8 +345,8 @@ struct UnfilterStripWorkers::Impl
     size_t stride{ 0 };
     uint8_t bpp{ 0 };
     size_t stripStart[MAX_STRIPS + 1]{};
-    std::unique_ptr<ProgressFlag[]> progress;
-    std::vector<std::thread> workers;
+    pibp::UniqueArray<ProgressFlag> progress;
+    pibp::Vector<std::thread> workers;
     std::mutex mutex;
     std::condition_variable workCv;
     size_t generation{ 0 };
@@ -412,7 +413,7 @@ struct UnfilterStripWorkers::Impl
 UnfilterStripWorkers::UnfilterStripWorkers(size_t strips,
                                            size_t rowBytes,
                                            uint8_t bpp)
-    : impl_(new Impl())
+    : impl_(pibp::allocate_object<Impl>())
 {
     impl_->strips = std::max<size_t>(1, std::min(strips, MAX_STRIPS));
     impl_->rowBytes = rowBytes;
@@ -423,7 +424,8 @@ UnfilterStripWorkers::UnfilterStripWorkers(size_t strips,
             ? rowBytes
             : ((rowBytes * k) / impl_->strips) / bpp * bpp;
     }
-    impl_->progress.reset(new ProgressFlag[impl_->strips]);
+    impl_->progress =
+        pibp::make_array_unique<ProgressFlag>(impl_->strips);
     try {
         impl_->workers.reserve(impl_->strips - 1U);
         for (size_t k = 1; k < impl_->strips; ++k) {

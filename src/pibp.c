@@ -59,10 +59,13 @@ pibp_valid_chunk_name(const char *name)
 static pibp_structp
 pibp_create_context(pibp_context_kind kind)
 {
-    pibp_structp pibp = calloc(1, sizeof(*pibp));
+    pibp_structp pibp = pibp_alloc_raw(NULL, sizeof(*pibp),
+                                       sizeof(void *));
     if (pibp == NULL) {
         return NULL;
     }
+    memset(pibp, 0, sizeof(*pibp));
+    pibp_init_allocator_callbacks(&pibp->allocator);
     pibp->kind = kind;
     pibp->error = PIBP_OK;
     pibp->threads = 0;
@@ -139,10 +142,10 @@ pibp_destroy_context(pibp_structp *pibp_ptr)
     pibp->read_state = NULL;
     pibp_write_state_destroy(pibp->write_state);
     pibp->write_state = NULL;
-    free(pibp->chunk_list);
+    pibp_free_raw(pibp->chunk_list);
     pibp->chunk_list = NULL;
     pibp->chunk_list_count = 0;
-    free(pibp->filter_list);
+    pibp_free_raw(pibp->filter_list);
     pibp->filter_list = NULL;
     pibp->filter_list_count = 0;
     pibp_infop info = pibp->info_head;
@@ -150,11 +153,11 @@ pibp_destroy_context(pibp_structp *pibp_ptr)
         pibp_infop next = info->next;
         info->owner = NULL;
         info->next = NULL;
-        free(info);
+        pibp_free_raw(info);
         info = next;
     }
     pibp->info_head = NULL;
-    free(pibp);
+    pibp_free_raw(pibp);
     *pibp_ptr = NULL;
 }
 
@@ -188,12 +191,15 @@ pibp_create_info_struct(pibp_structp pibp)
     if (pibp == NULL) {
         return NULL;
     }
-    pibp_infop info = calloc(1, sizeof(*info));
+    pibp->allocations_started = 1;
+    pibp_infop info = pibp_alloc_raw(&pibp->allocator, sizeof(*info),
+                                     sizeof(void *));
     if (info == NULL) {
         pibp_set_error(pibp, PIBP_OUT_OF_MEMORY,
                        "cannot allocate info structure");
         return NULL;
     }
+    memset(info, 0, sizeof(*info));
     info->owner = pibp;
     info->next = pibp->info_head;
     pibp->info_head = info;
@@ -220,7 +226,7 @@ pibp_destroy_info_struct(pibp_structp pibp, pibp_infop *info_ptr)
     }
     info->owner = NULL;
     info->next = NULL;
-    free(info);
+    pibp_free_raw(info);
     *info_ptr = NULL;
 }
 
@@ -246,6 +252,55 @@ const char *
 pibp_get_version_string(void)
 {
     return PIBP_VERSION_STRING;
+}
+
+uint32_t
+pibp_get_api_version(void)
+{
+    return (uint32_t)PIBP_API_VERSION;
+}
+
+pibp_error
+pibp_set_allocator(pibp_structp pibp, const pibp_allocator *allocator)
+{
+    if (pibp == NULL) {
+        return PIBP_INVALID_ARGUMENT;
+    }
+    if (pibp->allocations_started) {
+        pibp_set_error(pibp, PIBP_INVALID_ARGUMENT,
+                       "allocator must be configured before allocations begin");
+        return PIBP_INVALID_ARGUMENT;
+    }
+    if (allocator == NULL) {
+        pibp_init_allocator_callbacks(&pibp->allocator);
+        pibp_set_error(pibp, PIBP_OK, "");
+        return PIBP_OK;
+    }
+    if (allocator->version > PIBP_ALLOCATOR_VERSION) {
+        pibp_set_error(pibp, PIBP_UNSUPPORTED_FEATURE,
+                       "unsupported allocator structure version");
+        return PIBP_UNSUPPORTED_FEATURE;
+    }
+    if (allocator->version != PIBP_ALLOCATOR_VERSION
+        || allocator->struct_size < sizeof(pibp_allocator)) {
+        pibp_set_error(pibp, PIBP_INVALID_ARGUMENT,
+                       "invalid allocator structure size or version");
+        return PIBP_INVALID_ARGUMENT;
+    }
+    if (allocator->malloc_fn == NULL || allocator->realloc_fn == NULL
+        || allocator->free_fn == NULL) {
+        pibp_set_error(pibp, PIBP_INVALID_ARGUMENT,
+                       "all allocator callbacks are required");
+        return PIBP_INVALID_ARGUMENT;
+    }
+    pibp->allocator.struct_size = sizeof(pibp_allocator);
+    pibp->allocator.version = PIBP_ALLOCATOR_VERSION;
+    pibp->allocator.user_data = allocator->user_data;
+    pibp->allocator.malloc_fn = allocator->malloc_fn;
+    pibp->allocator.realloc_fn = allocator->realloc_fn;
+    pibp->allocator.free_fn = allocator->free_fn;
+    pibp_set_error(pibp, PIBP_OK, "");
+    return PIBP_OK;
 }
 
 void *
@@ -344,7 +399,7 @@ pibp_set_filter(pibp_structp pibp, pibp_filter filter)
                        "invalid filter strategy");
         return PIBP_INVALID_ARGUMENT;
     }
-    free(pibp->filter_list);
+    pibp_free_raw(pibp->filter_list);
     pibp->filter_list = NULL;
     pibp->filter_list_count = 0;
     pibp->filter = (int)filter;
@@ -379,7 +434,14 @@ pibp_set_filter_list(pibp_structp pibp,
     }
     int *list = NULL;
     if (count != 0) {
-        list = malloc(count * sizeof(*list));
+        if (count > (size_t)-1 / sizeof(*list)) {
+            pibp_set_error(pibp, PIBP_OUT_OF_MEMORY,
+                           "filter list is too large");
+            return PIBP_OUT_OF_MEMORY;
+        }
+        pibp->allocations_started = 1;
+        list = pibp_alloc_raw(&pibp->allocator, count * sizeof(*list),
+                              sizeof(void *));
         if (list == NULL) {
             pibp_set_error(pibp, PIBP_OUT_OF_MEMORY,
                            "cannot allocate filter list");
@@ -389,7 +451,7 @@ pibp_set_filter_list(pibp_structp pibp,
             list[i] = (int)filters[i];
         }
     }
-    free(pibp->filter_list);
+    pibp_free_raw(pibp->filter_list);
     pibp->filter_list = list;
     pibp->filter_list_count = count;
     pibp_set_error(pibp, PIBP_OK, "");
@@ -477,7 +539,9 @@ pibp_set_chunk_list(pibp_structp pibp,
             pibp_set_error(pibp, PIBP_OUT_OF_MEMORY, "chunk list is too large");
             return PIBP_OUT_OF_MEMORY;
         }
-        list = malloc(count * sizeof(*list));
+        pibp->allocations_started = 1;
+        list = pibp_alloc_raw(&pibp->allocator, count * sizeof(*list),
+                              sizeof(void *));
         if (list == NULL) {
             pibp_set_error(pibp, PIBP_OUT_OF_MEMORY,
                            "cannot allocate chunk list");
@@ -487,7 +551,7 @@ pibp_set_chunk_list(pibp_structp pibp,
             memcpy(list[i], names[i], 4);
         }
     }
-    free(pibp->chunk_list);
+    pibp_free_raw(pibp->chunk_list);
     pibp->chunk_list = list;
     pibp->chunk_list_count = count;
     pibp_set_error(pibp, PIBP_OK, "");

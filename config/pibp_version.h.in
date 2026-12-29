@@ -1,12 +1,26 @@
 #ifndef PIBP_VERSION_H
 #define PIBP_VERSION_H
 
+#include <stdint.h>
+
 #define PIBP_VERSION_MAJOR @PROJECT_VERSION_MAJOR@
 #define PIBP_VERSION_MINOR @PROJECT_VERSION_MINOR@
 #define PIBP_VERSION_PATCH @PROJECT_VERSION_PATCH@
 #define PIBP_VERSION_STRING "@PROJECT_VERSION@"
-/* Public C API contract version; independent of the shared-library SOVERSION. */
-#define PIBP_API_VERSION 1
+
+/*
+ * Public C API contract version; independent of the product release version
+ * and of the shared-library SOVERSION.
+ *
+ * Encoding: major in bits 0..7, minor in bits 8..15, patch in bits 16..23.
+ * Version 1.0.0 therefore has the stable numeric value 1.
+ */
+#define PIBP_API_VERSION_ENCODE(major, minor, patch) \
+    ((major) | ((minor) << 8) | ((patch) << 16))
+#define PIBP_API_VERSION_MAJOR(v) ((uint32_t)(v) & 0xFFU)
+#define PIBP_API_VERSION_MINOR(v) (((uint32_t)(v) >> 8U) & 0xFFU)
+#define PIBP_API_VERSION_PATCH(v) (((uint32_t)(v) >> 16U) & 0xFFU)
+#define PIBP_API_VERSION PIBP_API_VERSION_ENCODE(1, 0, 0)
 
 /* Compatibility alias used by the CLI and internal tests. */
 #ifndef PIBP_VERSION

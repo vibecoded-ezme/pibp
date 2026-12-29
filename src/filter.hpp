@@ -51,16 +51,16 @@ struct FilterScratch
         }
     }
 
-    std::vector<uint8_t> line;
-    std::vector<uint32_t> seen;
-    std::vector<uint32_t> counts;
-    std::vector<uint16_t> touched;
-    std::vector<uint64_t> lz_head;
-    std::vector<uint32_t> packed;
-    std::vector<uint16_t> seen16;
+    pibp::Vector<uint8_t> line;
+    pibp::Vector<uint32_t> seen;
+    pibp::Vector<uint32_t> counts;
+    pibp::Vector<uint16_t> touched;
+    pibp::Vector<uint64_t> lz_head;
+    pibp::Vector<uint32_t> packed;
+    pibp::Vector<uint16_t> seen16;
     // Lazily allocated by the Brute strategy so its compressor and trial
     // buffers are reused across row groups and Adam7 passes.
-    std::unique_ptr<BruteFilterScratch> brute;
+    pibp::UniquePtr<BruteFilterScratch> brute;
     uint32_t lz_generation{ 0 };
     uint32_t generation{ 0 };
     uint16_t packed_generation{ 0 };
@@ -106,9 +106,9 @@ struct FilterPlan
 // streaming compressor.  `last` selects finish; otherwise a sync-flush
 // boundary terminates the segment.
 void compress_filtered_segment(StreamCompressor& compressor,
-                               const std::vector<uint8_t>& filtered,
+                               const pibp::Vector<uint8_t>& filtered,
                                bool last,
-                               std::vector<uint8_t>& output);
+                               pibp::Vector<uint8_t>& output);
 
 // Forward-filter one row of payload bytes with Paeth.  `dst` excludes the
 // filter-type byte; `previous` must be non-null and points at the row above.
@@ -130,20 +130,20 @@ uint8_t choose_min_sum_filter(const uint8_t* row,
 // Filter selection and row-group filtering.
 const char* filter_name(int mode);
 int select_filter(const Image& image,
-                  const std::vector<RowGroup>& groups,
+                  const pibp::Vector<RowGroup>& groups,
                   int level,
                   size_t threads);
 void filter_group(const Image& image,
                   const RowGroup& group,
                   int filterMode,
-                  std::vector<uint8_t>& filtered,
+                  pibp::Vector<uint8_t>& filtered,
                   FilterScratch* reusable,
                   const FilterPlan& plan);
 void filter_frame(const Image& image,
                   const AnimationFrame& frame,
                   int filterMode,
                   FilterScratch& scratch,
-                  std::vector<uint8_t>& filtered);
+                  pibp::Vector<uint8_t>& filtered);
 size_t frame_row_bytes(const Image& image, const AnimationFrame& frame);
 // Append one Adam7 pass's filtered rows to `filtered`.
 void filter_one_pass(const uint8_t* raw,
@@ -155,7 +155,7 @@ void filter_one_pass(const uint8_t* raw,
                      int mode,
                      FilterScratch& scratch,
                      RawBuffer& passRaw,
-                     std::vector<uint8_t>& filtered);
+                     pibp::Vector<uint8_t>& filtered);
 
 // Adam7 pass filtering and per-pass/interlaced filter selection.
 void filter_raster_interlaced(const uint8_t* raw,
@@ -165,7 +165,7 @@ void filter_raster_interlaced(const uint8_t* raw,
                               uint8_t bitDepth,
                               uint8_t channels,
                               const std::array<int, 7>& modes,
-                              std::vector<uint8_t>& filtered);
+                              pibp::Vector<uint8_t>& filtered);
 std::array<int, 7> select_interlaced_modes_raster(
     const uint8_t* raw,
     uint32_t width,

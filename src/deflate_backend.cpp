@@ -2,8 +2,10 @@
 
 #include <atomic>
 #include <climits>
+#include <condition_variable>
 #include <mutex>
 #include <new>
+#include <thread>
 
 namespace pibp::deflate
 {
@@ -12,6 +14,7 @@ namespace
 enum class ProviderLifecycle : uint8_t
 {
     uninitialized = 0,
+    initializing,
     ready,
     failed
 };
@@ -28,6 +31,8 @@ struct Registry
     std::mutex builtin_mutex;
     std::atomic<bool> builtin_registered{ false };
     std::mutex mutex;
+    std::condition_variable init_cv;
+    std::thread::id initializing_thread{};
     std::vector<RegisteredProvider> providers;
     result first_failure{ result::ok };
     std::atomic<uint64_t> version{ 0 };
@@ -285,36 +290,62 @@ initialize()
 {
     ensure_builtin_registered();
     Registry& state = registry();
-    std::lock_guard<std::mutex> lock(state.mutex);
     bool changed = false;
-    for (RegisteredProvider& entry : state.providers) {
-        if (entry.lifecycle != ProviderLifecycle::uninitialized) {
+    std::unique_lock<std::mutex> lock(state.mutex);
+    for (;;) {
+        // A provider's init_once() may call back into the registry (select,
+        // register, or initialize).  Release the registry lock while running
+        // it, but serialize initialization across unrelated threads.
+        bool waiting_for_other_thread = false;
+        for (const RegisteredProvider& entry : state.providers) {
+            if (entry.lifecycle == ProviderLifecycle::initializing
+                && state.initializing_thread != std::this_thread::get_id()) {
+                waiting_for_other_thread = true;
+                break;
+            }
+        }
+        if (waiting_for_other_thread) {
+            state.init_cv.wait(lock);
             continue;
         }
+        size_t index = state.providers.size();
+        for (size_t i = 0; i < state.providers.size(); ++i) {
+            if (state.providers[i].lifecycle
+                == ProviderLifecycle::uninitialized) {
+                index = i;
+                break;
+            }
+        }
+        if (index == state.providers.size()) {
+            if (changed) {
+                state.version.fetch_add(1, std::memory_order_release);
+            }
+            return state.first_failure;
+        }
+        const provider_descriptor* provider = state.providers[index].provider;
+        state.providers[index].lifecycle = ProviderLifecycle::initializing;
+        state.initializing_thread = std::this_thread::get_id();
+        lock.unlock();
         result init = result::ok;
-        if (entry.provider->init_once != nullptr) {
+        if (provider->init_once != nullptr) {
             try {
-                init = entry.provider->init_once();
+                init = provider->init_once();
             } catch (const std::bad_alloc&) {
                 init = result::out_of_memory;
             } catch (...) {
                 init = result::backend_error;
             }
         }
-        if (init == result::ok) {
-            entry.lifecycle = ProviderLifecycle::ready;
-        } else {
-            entry.lifecycle = ProviderLifecycle::failed;
-            if (state.first_failure == result::ok) {
-                state.first_failure = init;
-            }
+        lock.lock();
+        state.providers[index].lifecycle = init == result::ok
+            ? ProviderLifecycle::ready : ProviderLifecycle::failed;
+        if (init != result::ok && state.first_failure == result::ok) {
+            state.first_failure = init;
         }
+        state.initializing_thread = std::thread::id{};
         changed = true;
+        state.init_cv.notify_all();
     }
-    if (changed) {
-        state.version.fetch_add(1, std::memory_order_release);
-    }
-    return state.first_failure;
 }
 
 result
@@ -416,6 +447,8 @@ reset_registry_for_tests()
     std::lock_guard<std::mutex> lock(state.mutex);
     state.providers.clear();
     state.first_failure = result::ok;
+    state.initializing_thread = std::thread::id{};
+    state.init_cv.notify_all();
     state.version.fetch_add(1, std::memory_order_release);
     // Suppress automatic built-in registration until the test explicitly asks
     // for register_builtin_providers().

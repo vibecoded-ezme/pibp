@@ -16,7 +16,7 @@
 #include <vector>
 
 struct pibp_read_state {
-    std::string path;
+    pibp::String path;
     pibp::Image image;
     bool have_path = false;
     bool image_ready = false;
@@ -90,7 +90,7 @@ raise_callback_error(pibp_error error,
         }
     }
     result[length] = '\0';
-    throw internal_error(error, std::string(result, length));
+    throw internal_error(error, pibp::String(result, length));
 }
 }  // namespace pibp
 
@@ -130,7 +130,8 @@ validate_read_info_call(pibp_structp pibp,
                         "invalid memory input");
         }
     } else if (pibp->io_kind == PIBP_IO_CALLBACK) {
-        if (pibp->read_fn == nullptr && pibp->read_fn_ex == nullptr) {
+        if (pibp->read_fn == nullptr && pibp->read_fn_ex == nullptr
+            && pibp->read_fn_stream == nullptr) {
             return fail(pibp, PIBP_INVALID_ARGUMENT,
                         "invalid read callback");
         }
@@ -146,8 +147,9 @@ pibp_error
 reset_read_input(pibp_structp pibp)
 {
     try {
+        pibp->allocations_started = 1;
         if (pibp->read_state == nullptr) {
-            pibp->read_state = new pibp_read_state();
+            pibp->read_state = pibp::allocate_object<pibp_read_state>();
         }
         pibp_read_state *state = pibp->read_state;
         state->have_path = false;
@@ -208,6 +210,44 @@ frame_row_bytes(const pibp::Image& image, const pibp::AnimationFrame& frame)
     const uint64_t rowBits = static_cast<uint64_t>(frame.width) * bitsPerPixel;
     return static_cast<size_t>((rowBits + 7U) / 8U);
 }
+
+class CallbackStreamInput final : public pibp::StreamInput
+{
+public:
+    explicit CallbackStreamInput(pibp_structp pibp) : pibp_(pibp) {}
+
+    size_t read(uint8_t* buffer, size_t capacity) override
+    {
+        pibp_error callback_error = PIBP_OK;
+        char callback_message[PIBP_ERROR_MESSAGE_SIZE];
+        std::memset(callback_message, 0, sizeof(callback_message));
+        const size_t got = pibp_->read_fn_stream(
+            pibp_, buffer, capacity, &callback_error, callback_message,
+            sizeof(callback_message));
+        callback_message[sizeof(callback_message) - 1U] = '\0';
+        const int raw_error = pibp::callback_error_value(&callback_error);
+        if (raw_error != PIBP_OK) {
+            if (raw_error >= static_cast<int>(PIBP_ERROR)
+                && raw_error <= static_cast<int>(PIBP_IO_ERROR)) {
+                pibp::raise_callback_error(
+                    static_cast<pibp_error>(raw_error), callback_message,
+                    sizeof(callback_message), "read callback failed");
+            }
+            pibp::raise_callback_error(
+                PIBP_ERROR, callback_message, sizeof(callback_message),
+                "read callback returned invalid error code");
+        }
+        if (got > capacity) {
+            pibp::raise_callback_error(
+                PIBP_IO_ERROR, callback_message, sizeof(callback_message),
+                "cannot read input from callback");
+        }
+        return got;
+    }
+
+private:
+    pibp_structp pibp_;
+};
 }  // namespace
 
 pibp_error
@@ -226,10 +266,12 @@ pibp_init_io(pibp_structp pibp, const char *filename)
     if (filename == nullptr) {
         return fail(pibp, PIBP_INVALID_ARGUMENT, "null input path");
     }
+    pibp::AllocatorScope allocator_scope(
+        pibp::allocator_from_public(pibp->allocator));
     try {
         // Allocate the path before resetting state so an allocation failure
         // leaves the previous input source active.
-        std::string path(filename);
+        pibp::String path(filename);
         const pibp_error reset = reset_read_input(pibp);
         if (reset != PIBP_OK) {
             return reset;
@@ -240,6 +282,7 @@ pibp_init_io(pibp_structp pibp, const char *filename)
         pibp->io_kind = PIBP_IO_FILE;
         pibp->read_fn = nullptr;
         pibp->read_fn_ex = nullptr;
+        pibp->read_fn_stream = nullptr;
         pibp->io_ptr = nullptr;
         pibp->read_memory = nullptr;
         pibp->read_memory_size = 0;
@@ -270,6 +313,8 @@ pibp_set_read_memory(pibp_structp pibp,
     if (size > pibp::MAX_INPUT_BYTES) {
         return fail(pibp, PIBP_INVALID_ARGUMENT, "input is too large");
     }
+    pibp::AllocatorScope allocator_scope(
+        pibp::allocator_from_public(pibp->allocator));
     const pibp_error reset = reset_read_input(pibp);
     if (reset != PIBP_OK) {
         return reset;
@@ -279,6 +324,7 @@ pibp_set_read_memory(pibp_structp pibp,
     pibp->read_memory_size = size;
     pibp->read_fn = nullptr;
     pibp->read_fn_ex = nullptr;
+    pibp->read_fn_stream = nullptr;
     pibp->io_ptr = nullptr;
     pibp_set_error(pibp, PIBP_OK, "");
     return PIBP_OK;
@@ -299,6 +345,8 @@ pibp_set_read_callback(pibp_structp pibp,
     if (read_fn == nullptr) {
         return fail(pibp, PIBP_INVALID_ARGUMENT, "null read callback");
     }
+    pibp::AllocatorScope allocator_scope(
+        pibp::allocator_from_public(pibp->allocator));
     const pibp_error reset = reset_read_input(pibp);
     if (reset != PIBP_OK) {
         return reset;
@@ -306,6 +354,7 @@ pibp_set_read_callback(pibp_structp pibp,
     pibp->io_kind = PIBP_IO_CALLBACK;
     pibp->read_fn = read_fn;
     pibp->read_fn_ex = nullptr;
+    pibp->read_fn_stream = nullptr;
     pibp->io_ptr = io_ptr;
     pibp->read_memory = nullptr;
     pibp->read_memory_size = 0;
@@ -328,6 +377,8 @@ pibp_set_read_callback_ex(pibp_structp pibp,
     if (read_fn == nullptr) {
         return fail(pibp, PIBP_INVALID_ARGUMENT, "null read callback");
     }
+    pibp::AllocatorScope allocator_scope(
+        pibp::allocator_from_public(pibp->allocator));
     const pibp_error reset = reset_read_input(pibp);
     if (reset != PIBP_OK) {
         return reset;
@@ -335,6 +386,39 @@ pibp_set_read_callback_ex(pibp_structp pibp,
     pibp->io_kind = PIBP_IO_CALLBACK;
     pibp->read_fn = nullptr;
     pibp->read_fn_ex = read_fn;
+    pibp->read_fn_stream = nullptr;
+    pibp->io_ptr = io_ptr;
+    pibp->read_memory = nullptr;
+    pibp->read_memory_size = 0;
+    pibp_set_error(pibp, PIBP_OK, "");
+    return PIBP_OK;
+}
+
+pibp_error
+pibp_set_read_callback_stream(pibp_structp pibp,
+                              pibp_stream_read_fn read_fn,
+                              void *io_ptr)
+{
+    if (pibp == nullptr) {
+        return PIBP_INVALID_ARGUMENT;
+    }
+    if (pibp->kind != PIBP_CONTEXT_READ) {
+        return fail(pibp, PIBP_INVALID_ARGUMENT,
+                    "context is not a read context");
+    }
+    if (read_fn == nullptr) {
+        return fail(pibp, PIBP_INVALID_ARGUMENT, "null read callback");
+    }
+    pibp::AllocatorScope allocator_scope(
+        pibp::allocator_from_public(pibp->allocator));
+    const pibp_error reset = reset_read_input(pibp);
+    if (reset != PIBP_OK) {
+        return reset;
+    }
+    pibp->io_kind = PIBP_IO_CALLBACK;
+    pibp->read_fn = nullptr;
+    pibp->read_fn_ex = nullptr;
+    pibp->read_fn_stream = read_fn;
     pibp->io_ptr = io_ptr;
     pibp->read_memory = nullptr;
     pibp->read_memory_size = 0;
@@ -350,6 +434,8 @@ pibp_read_info(pibp_structp pibp, pibp_infop info)
     if (check != PIBP_OK) {
         return check;
     }
+    pibp::AllocatorScope allocator_scope(
+        pibp::allocator_from_public(pibp->allocator));
     pibp_begin_image_state(pibp);
     try {
         pibp::ReadOptions options;
@@ -363,16 +449,21 @@ pibp_read_info(pibp_structp pibp, pibp_infop info)
         }
         pibp::Image image;
         if (pibp->io_kind == PIBP_IO_FILE) {
-            image = pibp::read_png(pibp::fs::path(state->path), options);
+            image = pibp::read_png(pibp::path_from_utf8(state->path), options);
         } else if (pibp->io_kind == PIBP_IO_MEMORY) {
             image = pibp::read_png_memory(pibp->read_memory,
                                           pibp->read_memory_size, options);
         } else if (pibp->io_kind == PIBP_IO_CALLBACK) {
-            std::vector<uint8_t> input;
+            if (pibp->read_fn_stream != nullptr) {
+                CallbackStreamInput input(pibp);
+                image = pibp::read_png_stream(input, options);
+            } else {
+            pibp::ByteVector input;
             // Heap-allocated: the callback path must also work on threads
             // with small stacks (musl defaults to a 128 KiB thread stack).
             constexpr size_t READ_CHUNK_BYTES = 64U * 1024U;
-            std::unique_ptr<uint8_t[]> chunk(new uint8_t[READ_CHUNK_BYTES]);
+            pibp::UniqueArray<uint8_t> chunk =
+                pibp::make_array_unique<uint8_t>(READ_CHUNK_BYTES);
             if (pibp->read_fn_ex != nullptr) {
                 for (;;) {
                     pibp_error callback_error = PIBP_OK;
@@ -430,6 +521,7 @@ pibp_read_info(pibp_structp pibp, pibp_infop info)
             }
             image = pibp::read_png_memory(
                 input.empty() ? nullptr : input.data(), input.size(), options);
+            }
         } else {
             pibp::raise(PIBP_INVALID_ARGUMENT, "input is not initialized");
         }
@@ -731,6 +823,94 @@ pibp_get_frame_info(pibp_infop info,
     return PIBP_OK;
 }
 
+pibp_error
+pibp_get_frame_info_ex(pibp_infop info,
+                       size_t index,
+                       pibp_frame_info_v2 *frame,
+                       size_t frame_size)
+{
+    if (info != nullptr && info->owner != nullptr) {
+        if (frame == nullptr) {
+            return fail(info->owner, PIBP_INVALID_ARGUMENT,
+                        "null frame info");
+        }
+        if (frame_size < offsetof(pibp_frame_info_v2, width)
+            || frame->struct_size != frame_size) {
+            return fail(info->owner, PIBP_INVALID_ARGUMENT,
+                        "invalid frame info size");
+        }
+        if (frame->version > PIBP_FRAME_INFO_VERSION) {
+            return fail(info->owner, PIBP_UNSUPPORTED_FEATURE,
+                        "unsupported frame info version");
+        }
+        if (frame->version != PIBP_FRAME_INFO_VERSION) {
+            return fail(info->owner, PIBP_INVALID_ARGUMENT,
+                        "invalid frame info version");
+        }
+    } else if (frame == nullptr
+               || frame_size < offsetof(pibp_frame_info_v2, width)
+               || frame->struct_size != frame_size) {
+        return PIBP_INVALID_ARGUMENT;
+    } else if (frame->version > PIBP_FRAME_INFO_VERSION) {
+        return PIBP_UNSUPPORTED_FEATURE;
+    } else if (frame->version != PIBP_FRAME_INFO_VERSION) {
+        return PIBP_INVALID_ARGUMENT;
+    }
+    const pibp_metadata *meta = pibp_info_metadata(info);
+    const pibp::Image *image = info_image(info, meta);
+    if (meta == nullptr || image == nullptr || !meta->animated
+        || index >= image->frames.size()) {
+        if (info != nullptr && info->owner != nullptr) {
+            pibp_set_error(info->owner, PIBP_INVALID_ARGUMENT,
+                           meta == nullptr ? "invalid info handle"
+                                           : "invalid frame index");
+        }
+        return PIBP_INVALID_ARGUMENT;
+    }
+    const pibp::AnimationFrame& source = image->frames[index];
+    uint8_t* base = reinterpret_cast<uint8_t*>(frame);
+    const size_t writable = std::min<size_t>(
+        frame_size, sizeof(pibp_frame_info_v2));
+    std::memset(base, 0, writable);
+    frame->struct_size = frame_size;
+    frame->version = PIBP_FRAME_INFO_VERSION;
+    const auto put = [&](size_t offset, const void* data, size_t size) {
+        if (offset <= frame_size && size <= frame_size - offset) {
+            std::memcpy(base + offset, data, size);
+        }
+    };
+    const uint32_t width = source.width;
+    const uint32_t height = source.height;
+    const uint32_t x_offset = source.x;
+    const uint32_t y_offset = source.y;
+    const uint16_t delay_num = source.delayNum;
+    const uint16_t delay_den = source.delayDen;
+    const uint8_t dispose_op = source.disposeOp;
+    const uint8_t blend_op = source.blendOp;
+    const uint8_t is_default = source.defaultImage ? 1U : 0U;
+    const uint8_t reserved0 = 0;
+    const size_t row_bytes = frame_row_bytes(*image, source);
+    put(offsetof(pibp_frame_info_v2, width), &width, sizeof(width));
+    put(offsetof(pibp_frame_info_v2, height), &height, sizeof(height));
+    put(offsetof(pibp_frame_info_v2, x_offset), &x_offset, sizeof(x_offset));
+    put(offsetof(pibp_frame_info_v2, y_offset), &y_offset, sizeof(y_offset));
+    put(offsetof(pibp_frame_info_v2, delay_num), &delay_num, sizeof(delay_num));
+    put(offsetof(pibp_frame_info_v2, delay_den), &delay_den, sizeof(delay_den));
+    put(offsetof(pibp_frame_info_v2, dispose_op), &dispose_op,
+        sizeof(dispose_op));
+    put(offsetof(pibp_frame_info_v2, blend_op), &blend_op, sizeof(blend_op));
+    put(offsetof(pibp_frame_info_v2, is_default_image), &is_default,
+        sizeof(is_default));
+    put(offsetof(pibp_frame_info_v2, reserved0), &reserved0,
+        sizeof(reserved0));
+    put(offsetof(pibp_frame_info_v2, row_bytes), &row_bytes,
+        sizeof(row_bytes));
+    if (info->owner != nullptr) {
+        pibp_set_error(info->owner, PIBP_OK, "");
+    }
+    return PIBP_OK;
+}
+
 const uint8_t *
 pibp_get_frame_data(pibp_infop info, size_t index, size_t *size)
 {
@@ -847,6 +1027,8 @@ pibp_transfer_image(pibp_structp destination_pibp,
         return pibp::fail(destination_pibp, PIBP_INVALID_ARGUMENT,
                           "destination is not a write context");
     }
+    pibp::AllocatorScope allocator_scope(
+        pibp::allocator_from_public(destination_pibp->allocator));
     if (destination_info == nullptr
         || destination_info->owner != destination_pibp) {
         return pibp::fail(destination_pibp, PIBP_INVALID_ARGUMENT,
@@ -884,5 +1066,5 @@ pibp_transfer_image(pibp_structp destination_pibp,
 void
 pibp_read_state_destroy(pibp_read_state *state)
 {
-    delete state;
+    pibp::destroy_object(state);
 }

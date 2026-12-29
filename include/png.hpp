@@ -12,7 +12,7 @@ namespace pibp
 struct Chunk
 {
     std::array<char, 4> type{};
-    std::vector<uint8_t> data;
+    pibp::Vector<uint8_t> data;
 };
 
 struct AnimationFrame
@@ -55,12 +55,12 @@ struct Image
     size_t pibpChunks{ 0 };
     // Frames in acTL order.  The first entry is the default-image frame when
     // its fcTL appears before IDAT.
-    std::vector<AnimationFrame> frames;
+    pibp::Vector<AnimationFrame> frames;
     // Unfiltered pixel rows, rowBytes * height bytes.
     RawBuffer raw;
     // Ancillary chunks before the first IDAT and after the last IDAT.
-    std::vector<Chunk> before;
-    std::vector<Chunk> after;
+    pibp::Vector<Chunk> before;
+    pibp::Vector<Chunk> after;
 };
 
 enum class ChunkMode
@@ -77,7 +77,7 @@ struct ReadOptions
     size_t threads{ 0 };
     ChunkMode chunkMode{ ChunkMode::Default };
     // Optional chunk names for ChunkMode::Strip and ChunkMode::Keep.
-    std::vector<std::array<char, 4>> chunkList;
+    pibp::Vector<std::array<char, 4>> chunkList;
 };
 
 // Row-filter strategies, numbered like oxipng's -f/--filters option so the
@@ -114,7 +114,7 @@ struct EncodeOptions
     int filter{ FILTER_AUTO };
     // Concrete candidate strategies from pibp_set_filter_list().  When more
     // than one is given, each is encoded and the smallest output wins.
-    std::vector<int> filters;
+    pibp::Vector<int> filters;
     // Emit an Adam7-interlaced PNG.  This is a testing aid: the output is a
     // single stream without independent chunks or piBP metadata.
     bool interlace{ false };
@@ -132,14 +132,38 @@ struct EncodeStats
     size_t filterCandidates{ 0 };
 };
 
+// Incremental byte input source for streaming callback decoders.  read()
+// returns 0 for EOF; errors are reported by throwing an internal_error (the
+// callback adapter preserves the application's pibp_error and diagnostic).
+class StreamInput
+{
+public:
+    virtual ~StreamInput() = default;
+    virtual size_t read(uint8_t* buffer, size_t capacity) = 0;
+};
+
+// Incremental byte output sink for streaming callback encoders.  write() is
+// called serially on the encoding thread; it must consume all `size` bytes or
+// throw an internal_error.
+class ByteSink
+{
+public:
+    virtual ~ByteSink() = default;
+    virtual void write(const uint8_t* data, size_t size) = 0;
+};
+
 Image read_png(const fs::path& path, const ReadOptions& options = {});
 Image read_png_memory(const uint8_t* data,
                       size_t size,
                       const ReadOptions& options = {});
+Image read_png_stream(StreamInput& input, const ReadOptions& options = {});
 EncodeStats write_png(const fs::path& path, const Image& image, const EncodeOptions& options);
 EncodeStats write_png_memory(const Image& image,
                              const EncodeOptions& options,
-                             std::vector<uint8_t>& output);
+                             pibp::ByteVector& output);
+EncodeStats write_png_stream(const Image& image,
+                             const EncodeOptions& options,
+                             ByteSink& sink);
 
 // Convert an 8-bit truecolor image and its APNG frames to an indexed PNG when
 // the whole image uses at most 256 distinct RGBA colors.  The conversion is

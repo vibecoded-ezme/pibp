@@ -13,9 +13,9 @@
 #include <vector>
 
 struct pibp_write_state {
-    std::string path;
+    pibp::String path;
     pibp::Image image;
-    std::vector<uint8_t> memory_output;
+    pibp::Vector<uint8_t> memory_output;
     // Cached sums derived from the image lists.  They are updated
     // incrementally as chunks/frames are added instead of rescanning the
     // whole image on every setter call.
@@ -33,8 +33,9 @@ namespace
 pibp_write_state *
 ensure_write_state(pibp_structp pibp)
 {
+    pibp->allocations_started = 1;
     if (pibp->write_state == nullptr) {
-        pibp->write_state = new pibp_write_state();
+        pibp->write_state = pibp::allocate_object<pibp_write_state>();
     }
     return pibp->write_state;
 }
@@ -215,6 +216,51 @@ frame_row_bytes(const pibp::Image& image, const pibp_frame_info& frame)
     const uint64_t rowBits = static_cast<uint64_t>(frame.width) * bitsPerPixel;
     return static_cast<size_t>((rowBits + 7U) / 8U);
 }
+
+class CallbackByteSink final : public pibp::ByteSink
+{
+public:
+    explicit CallbackByteSink(pibp_structp pibp) : pibp_(pibp) {}
+
+    void write(const uint8_t* data, size_t length) override
+    {
+        size_t offset = 0;
+        while (offset < length) {
+            const size_t remaining = length - offset;
+            pibp_error callback_error = PIBP_OK;
+            char callback_message[PIBP_ERROR_MESSAGE_SIZE];
+            std::memset(callback_message, 0, sizeof(callback_message));
+            const size_t written = pibp_->write_fn_stream(
+                pibp_, data + offset, remaining, &callback_error,
+                callback_message, sizeof(callback_message));
+            callback_message[sizeof(callback_message) - 1U] = '\0';
+            const int raw_error = pibp::callback_error_value(&callback_error);
+            if (raw_error != PIBP_OK) {
+                if (raw_error >= static_cast<int>(PIBP_ERROR)
+                    && raw_error <= static_cast<int>(PIBP_IO_ERROR)) {
+                    pibp::raise_callback_error(
+                        static_cast<pibp_error>(raw_error),
+                        callback_message, sizeof(callback_message),
+                        "write callback failed");
+                }
+                pibp::raise_callback_error(
+                    PIBP_ERROR, callback_message,
+                    sizeof(callback_message),
+                    "write callback returned invalid error code");
+            }
+            if (written == 0 || written > remaining) {
+                pibp::raise_callback_error(
+                    PIBP_IO_ERROR, callback_message,
+                    sizeof(callback_message),
+                    "write failed: output callback");
+            }
+            offset += written;
+        }
+    }
+
+private:
+    pibp_structp pibp_;
+};
 }  // namespace
 
 extern "C" pibp_error
@@ -230,8 +276,10 @@ pibp_write_init_io(pibp_structp pibp, const char *filename)
     if (filename == nullptr) {
         return pibp::fail(pibp, PIBP_INVALID_ARGUMENT, "null output path");
     }
+    pibp::AllocatorScope allocator_scope(
+        pibp::allocator_from_public(pibp->allocator));
     try {
-        std::string path(filename);
+        pibp::String path(filename);
         pibp_write_state *state = ensure_write_state(pibp);
         state->path = std::move(path);
         state->memory_output.clear();
@@ -241,6 +289,7 @@ pibp_write_init_io(pibp_structp pibp, const char *filename)
         pibp->io_kind = PIBP_IO_FILE;
         pibp->write_fn = nullptr;
         pibp->write_fn_ex = nullptr;
+        pibp->write_fn_stream = nullptr;
         pibp->io_ptr = nullptr;
         clear_output_metadata(pibp);
         pibp_set_error(pibp, PIBP_OK, "");
@@ -268,6 +317,8 @@ pibp_set_write_callback(pibp_structp pibp,
         return pibp::fail(pibp, PIBP_INVALID_ARGUMENT,
                           "null write callback");
     }
+    pibp::AllocatorScope allocator_scope(
+        pibp::allocator_from_public(pibp->allocator));
     try {
         pibp_write_state *state = ensure_write_state(pibp);
         state->path.clear();
@@ -278,6 +329,7 @@ pibp_set_write_callback(pibp_structp pibp,
         pibp->io_kind = PIBP_IO_CALLBACK;
         pibp->write_fn = write_fn;
         pibp->write_fn_ex = nullptr;
+        pibp->write_fn_stream = nullptr;
         pibp->io_ptr = io_ptr;
         clear_output_metadata(pibp);
         pibp_set_error(pibp, PIBP_OK, "");
@@ -305,6 +357,8 @@ pibp_set_write_callback_ex(pibp_structp pibp,
         return pibp::fail(pibp, PIBP_INVALID_ARGUMENT,
                           "null write callback");
     }
+    pibp::AllocatorScope allocator_scope(
+        pibp::allocator_from_public(pibp->allocator));
     try {
         pibp_write_state *state = ensure_write_state(pibp);
         state->path.clear();
@@ -315,6 +369,47 @@ pibp_set_write_callback_ex(pibp_structp pibp,
         pibp->io_kind = PIBP_IO_CALLBACK;
         pibp->write_fn = nullptr;
         pibp->write_fn_ex = write_fn;
+        pibp->write_fn_stream = nullptr;
+        pibp->io_ptr = io_ptr;
+        clear_output_metadata(pibp);
+        pibp_set_error(pibp, PIBP_OK, "");
+        return PIBP_OK;
+    } catch (const std::bad_alloc&) {
+        return pibp::fail(pibp, PIBP_OUT_OF_MEMORY, "out of memory");
+    } catch (const std::exception& exception) {
+        return record_encode_exception(pibp, exception);
+    }
+}
+
+pibp_error
+pibp_set_write_callback_stream(pibp_structp pibp,
+                               pibp_stream_write_fn write_fn,
+                               void *io_ptr)
+{
+    if (pibp == nullptr) {
+        return PIBP_INVALID_ARGUMENT;
+    }
+    if (pibp->kind != PIBP_CONTEXT_WRITE) {
+        return pibp::fail(pibp, PIBP_INVALID_ARGUMENT,
+                          "context is not a write context");
+    }
+    if (write_fn == nullptr) {
+        return pibp::fail(pibp, PIBP_INVALID_ARGUMENT,
+                          "null write callback");
+    }
+    pibp::AllocatorScope allocator_scope(
+        pibp::allocator_from_public(pibp->allocator));
+    try {
+        pibp_write_state *state = ensure_write_state(pibp);
+        state->path.clear();
+        state->have_path = false;
+        state->memory_output.clear();
+        state->info_prepared = false;
+        state->image_done = false;
+        pibp->io_kind = PIBP_IO_CALLBACK;
+        pibp->write_fn = nullptr;
+        pibp->write_fn_ex = nullptr;
+        pibp->write_fn_stream = write_fn;
         pibp->io_ptr = io_ptr;
         clear_output_metadata(pibp);
         pibp_set_error(pibp, PIBP_OK, "");
@@ -336,6 +431,8 @@ pibp_set_write_memory(pibp_structp pibp)
         return pibp::fail(pibp, PIBP_INVALID_ARGUMENT,
                           "context is not a write context");
     }
+    pibp::AllocatorScope allocator_scope(
+        pibp::allocator_from_public(pibp->allocator));
     try {
         pibp_write_state *state = ensure_write_state(pibp);
         state->path.clear();
@@ -346,6 +443,7 @@ pibp_set_write_memory(pibp_structp pibp)
         pibp->io_kind = PIBP_IO_MEMORY;
         pibp->write_fn = nullptr;
         pibp->write_fn_ex = nullptr;
+        pibp->write_fn_stream = nullptr;
         pibp->io_ptr = nullptr;
         clear_output_metadata(pibp);
         pibp_set_error(pibp, PIBP_OK, "");
@@ -403,6 +501,8 @@ pibp_set_ihdr(pibp_infop info,
         return pibp::fail(pibp, PIBP_INVALID_ARGUMENT,
                           "image data is too large");
     }
+    pibp::AllocatorScope allocator_scope(
+        pibp::allocator_from_public(pibp->allocator));
     try {
         pibp_write_state *state = ensure_write_state(pibp);
         pibp_begin_image_state(pibp);
@@ -452,6 +552,8 @@ pibp_set_image_data(pibp_infop info,
         return pibp::fail(pibp, PIBP_INVALID_ARGUMENT,
                           "image data size does not match its dimensions");
     }
+    pibp::AllocatorScope allocator_scope(
+        pibp::allocator_from_public(pibp->allocator));
     try {
         state->image.raw.resize(size);
         if (size != 0) {
@@ -509,6 +611,8 @@ pibp_set_chunk(pibp_infop info,
         return pibp::fail(pibp, PIBP_INVALID_ARGUMENT,
                           "PNG ancillary data is too large");
     }
+    pibp::AllocatorScope allocator_scope(
+        pibp::allocator_from_public(pibp->allocator));
     try {
         pibp::Chunk chunk;
         std::memcpy(chunk.type.data(), type, 4);
@@ -556,6 +660,8 @@ pibp_set_animation_control(pibp_infop info,
         return pibp::fail(pibp, PIBP_INVALID_ARGUMENT,
                           "invalid APNG frame count");
     }
+    pibp::AllocatorScope allocator_scope(
+        pibp::allocator_from_public(pibp->allocator));
     try {
         if (frame_count != 0) {
             state->image.frames.reserve(frame_count);
@@ -652,6 +758,8 @@ pibp_add_frame(pibp_infop info,
         }
         frameBytes = expectedSize;
     }
+    pibp::AllocatorScope allocator_scope(
+        pibp::allocator_from_public(pibp->allocator));
     try {
         pibp::AnimationFrame target;
         target.width = frame->width;
@@ -692,6 +800,8 @@ pibp_write_info(pibp_structp pibp, pibp_infop info)
     if (check != PIBP_OK) {
         return check;
     }
+    pibp::AllocatorScope allocator_scope(
+        pibp::allocator_from_public(pibp->allocator));
     try {
         const bool reduced = pibp->palette_reduction != 0
             && pibp::reduce_to_palette(state->image);
@@ -738,7 +848,8 @@ pibp_write_image(pibp_structp pibp, pibp_infop info)
         return pibp::fail(pibp, PIBP_ERROR, "output is not initialized");
     }
     if (pibp->io_kind == PIBP_IO_CALLBACK
-        && pibp->write_fn == nullptr && pibp->write_fn_ex == nullptr) {
+        && pibp->write_fn == nullptr && pibp->write_fn_ex == nullptr
+        && pibp->write_fn_stream == nullptr) {
         invalidate_write_image(pibp);
         return pibp::fail(pibp, PIBP_ERROR, "write callback is not initialized");
     }
@@ -747,6 +858,8 @@ pibp_write_image(pibp_structp pibp, pibp_infop info)
         invalidate_write_image(pibp);
         return pibp::fail(pibp, PIBP_ERROR, "output is not initialized");
     }
+    pibp::AllocatorScope allocator_scope(
+        pibp::allocator_from_public(pibp->allocator));
     try {
         pibp::EncodeOptions options;
         options.level = pibp->compression_level;
@@ -754,19 +867,24 @@ pibp_write_image(pibp_structp pibp, pibp_infop info)
         options.chunkSize = pibp->block_size;
         options.cutoff = pibp->cutoff;
         options.filter = pibp->filter;
-        options.filters.assign(pibp->filter_list,
-                               pibp->filter_list + pibp->filter_list_count);
+        if (pibp->filter_list_count != 0) {
+            options.filters.assign(pibp->filter_list,
+                                   pibp->filter_list + pibp->filter_list_count);
+        }
         options.interlace = pibp->interlace != 0;
         options.pibpOutput = pibp->pibp_output != 0;
         pibp::EncodeStats stats;
         if (pibp->io_kind == PIBP_IO_FILE) {
-            stats = pibp::write_png(pibp::fs::path(state->path),
+            stats = pibp::write_png(pibp::path_from_utf8(state->path),
                                     state->image, options);
         } else if (pibp->io_kind == PIBP_IO_MEMORY) {
             stats = pibp::write_png_memory(state->image, options,
                                            state->memory_output);
+        } else if (pibp->write_fn_stream != nullptr) {
+            CallbackByteSink sink(pibp);
+            stats = pibp::write_png_stream(state->image, options, sink);
         } else {
-            std::vector<uint8_t> bytes;
+            pibp::Vector<uint8_t> bytes;
             stats = pibp::write_png_memory(state->image, options, bytes);
             const size_t total_size = bytes.size();
             size_t offset = 0;
@@ -857,7 +975,14 @@ pibp_write_end(pibp_structp pibp)
 const char *
 pibp_get_filter_name(pibp_filter filter)
 {
-    return pibp::filter_name(static_cast<int>(filter));
+    // Read the enum representation byte-wise: callers may pass an
+    // out-of-range value from C, which must return "unknown" without an
+    // invalid-enum load.
+    int value = 0;
+    static_assert(sizeof(value) == sizeof(filter),
+                  "pibp_filter must be int-sized");
+    std::memcpy(&value, &filter, sizeof(value));
+    return pibp::filter_name(value);
 }
 
 namespace pibp
@@ -874,7 +999,7 @@ write_memory_data(const pibp_structp context, size_t *size)
         || !context->write_state->image_done) {
         return nullptr;
     }
-    const std::vector<uint8_t>& output = context->write_state->memory_output;
+    const pibp::Vector<uint8_t>& output = context->write_state->memory_output;
     if (size != nullptr) {
         *size = output.size();
     }
@@ -904,6 +1029,8 @@ assign_write_image(pibp_structp context,
         return fail(context, PIBP_INVALID_ARGUMENT,
                     "info structure does not belong to context");
     }
+    pibp::AllocatorScope allocator_scope(
+        pibp::allocator_from_public(context->allocator));
     pibp_write_state *state = nullptr;
     try {
         // Allocation is the only fallible step; perform it before moving
@@ -934,5 +1061,5 @@ assign_write_image(pibp_structp context,
 extern "C" void
 pibp_write_state_destroy(pibp_write_state *state)
 {
-    delete state;
+    pibp::destroy_object(state);
 }

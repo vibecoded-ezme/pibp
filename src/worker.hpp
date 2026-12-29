@@ -1,6 +1,9 @@
 #pragma once
 
+#include "allocator.hpp"
+
 #include <thread>
+#include <type_traits>
 #include <utility>
 
 namespace pibp
@@ -29,6 +32,13 @@ spawn_worker(Function&& function)
 #ifdef PIBP_TEST_HOOKS
     detail::check_test_worker_start();
 #endif
-    return std::thread(std::forward<Function>(function));
+    // Every worker starts with the spawning operation's allocator so its
+    // scratch containers and provider states use the context allocator.
+    AllocatorCallbacks callbacks = current_allocator();
+    using Decayed = std::decay_t<Function>;
+    return std::thread([callbacks, function = Decayed(std::forward<Function>(function))]() mutable {
+        AllocatorScope scope(callbacks);
+        function();
+    });
 }
 }  // namespace pibp

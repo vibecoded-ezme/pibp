@@ -86,16 +86,26 @@ struct pibp_struct {
     pibp_io_kind io_kind;
     pibp_read_fn read_fn;
     pibp_read_fn_ex read_fn_ex;
+    pibp_stream_read_fn read_fn_stream;
     pibp_write_fn write_fn;
     pibp_write_fn_ex write_fn_ex;
+    pibp_stream_write_fn write_fn_stream;
     void *io_ptr;
     const uint8_t *read_memory;
     size_t read_memory_size;
     pibp_read_state *read_state;
     pibp_write_state *write_state;
+    pibp_allocator allocator;
+    int allocations_started;
 };
 
 void pibp_set_error(pibp_structp pibp, pibp_error error, const char *message);
+void pibp_init_allocator_callbacks(pibp_allocator *allocator);
+void *pibp_alloc_raw(const pibp_allocator *allocator,
+                     size_t size,
+                     size_t alignment);
+void pibp_free_raw(void *pointer);
+
 void pibp_read_state_destroy(pibp_read_state *state);
 void pibp_write_state_destroy(pibp_write_state *state);
 pibp_error pibp_write_init_io(pibp_structp pibp, const char *filename);

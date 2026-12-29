@@ -329,6 +329,42 @@ Builds can select upstream zlib or system zlib instead of zlib-ng, enable the
 optional ISA-L provider, or disable libdeflate; backend selection stays
 private to the library.
 
+
+## Public C API plumbing
+
+The public context owns one image state and exposes only opaque handles.
+New public structures use a size/version preamble (`pibp_frame_info_v2`,
+`pibp_allocator`) while the legacy `pibp_frame_info` layout and getter remain
+unchanged for ABI compatibility.  `pibp_get_frame_info_ex()` validates the
+caller's size/version and copies only fields that fit, so a newer library never
+writes beyond an older caller's structure.
+
+An optional per-context allocator is installed before the context's first
+allocation.  Each allocation made through it carries a private header with its
+owning callbacks and raw base pointer; C++ containers use a stateless
+allocator that obtains the current operation's callbacks from a thread-local
+scope (captured by worker wrappers), and every deallocation uses the header's
+recorded callbacks.  This makes image transfer between contexts with different
+allocators safe without copying pixels.  zlib streams use per-stream
+`zalloc`/`zfree`, libdeflate objects use per-object allocator options, and
+ISA-L compressor/decompressor state plus level buffers are allocated through
+the same path.  Process-wide registry state, filesystem path/error strings,
+C++ runtime exception storage, thread-runtime internals, and the bundled `pidb`
+engine's own internal context/thread allocations remain on the system allocator
+and are documented as limitations; `pidb` worker scratch buffers use the
+operation's context allocator.
+
+Legacy and `_ex` callbacks retain the existing whole-image buffering path.  The
+`_stream` callbacks use a `StreamInput`/`ByteSink` internal interface:
+`FileReader` gains a callback mode that pulls bounded blocks only as chunk
+parsing/row inflate needs them (streaming `piBP` input decodes IDAT through the
+row decoder and validates the piBP layout after IDAT), while the encoder's
+output writers deliver signature/chunks/IDAT/fdAT directly to the callback.
+Callbacks execute only on the calling thread; compression/unfilter workers
+never call user code.  Multi-candidate filter selection spools complete
+candidates to temporary files rather than retaining a complete output buffer
+in memory before streaming the selected candidate.
+
 ## Limitations
 
 - Interlaced input is written back as a progressive image by default;

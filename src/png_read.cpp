@@ -16,6 +16,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -100,7 +101,7 @@ is_standard_chunk_safe_to_keep(const std::array<char, 4>& type)
 }
 
 bool
-chunk_in_list(const std::vector<std::array<char, 4>>& list,
+chunk_in_list(const pibp::Vector<std::array<char, 4>>& list,
               const std::array<char, 4>& type)
 {
     for (const std::array<char, 4>& candidate : list) {
@@ -151,10 +152,10 @@ type_is(const std::array<char, 4>& type, const char* name)
     return std::memcmp(type.data(), name, 4) == 0;
 }
 
-std::string
+pibp::String
 type_string(const std::array<char, 4>& type)
 {
-    return std::string(type.data(), sizeof(type));
+    return pibp::String(type.data(), sizeof(type));
 }
 
 // Chunk types whose handlers consume the payload bytes.  fdAT has a separate
@@ -342,6 +343,11 @@ public:
               size_t threads = 1)
     {
         shutdownPipeline();
+        done_ = false;
+        failed_ = false;
+        trailing_ = false;
+        filled_ = 0;
+        total_out_ = 0;
         height_ = height;
         bitDepth_ = bitDepth;
         interlace_ = interlace;
@@ -378,7 +384,7 @@ public:
                     * (static_cast<uint64_t>(pass.rowBytes) + 1U);
             }
             if (maxPass > passRawCapacity_) {
-                passRaw_.reset(new uint8_t[maxPass]);
+                passRaw_ = pibp::make_array_unique<uint8_t>(maxPass);
                 passRawCapacity_ = maxPass;
             }
             advancePass();
@@ -411,20 +417,18 @@ public:
         }
         activeRow_ = 0;
         if (!decompressor_) {
-            decompressor_.reset(new StreamDecompressor(
+            decompressor_.reset(pibp::allocate_object<StreamDecompressor>(
                 format::zlib, deflate::cap_stream_finish));
         } else {
             const result reset = decompressor_->reset();
+            if (reset == result::out_of_memory) {
+                throw std::bad_alloc();
+            }
             if (reset != result::ok) {
-                pibp::raise(PIBP_ERROR, 
+                pibp::raise(PIBP_ERROR,
                     "cannot initialize decompression backend");
             }
         }
-        done_ = false;
-        failed_ = false;
-        trailing_ = false;
-        filled_ = 0;
-        total_out_ = 0;
     }
 
     void feed(const uint8_t* data, size_t size)
@@ -695,8 +699,8 @@ private:
             1U, blockBytes_ / std::max<size_t>(1U, rowLimit_));
         strips = std::min(strips, rowsPerBlock);
         if (strips >= 2) {
-            pipelineStrips_.reset(
-                new UnfilterStripWorkers(strips, rowBytes_, bpp_));
+            pipelineStrips_.reset(pibp::allocate_object<UnfilterStripWorkers>(
+                strips, rowBytes_, bpp_));
         }
         try {
             pipelineWorker_ = spawn_worker(
@@ -774,9 +778,9 @@ private:
                 const std::exception_ptr error = error_;
                 std::rethrow_exception(error);
             }
-            busy_[slot] = true;
             jobs_.push_back(PipelineJob{
                 currentRow(), static_cast<uint32_t>(rows), startRow, slot });
+            busy_[slot] = true;
         }
         pipelineWorkCv_.notify_one();
         py_ += static_cast<uint32_t>(rows);
@@ -942,7 +946,7 @@ private:
         filled_ = 0;
     }
 
-    std::unique_ptr<StreamDecompressor> decompressor_;
+    pibp::UniquePtr<StreamDecompressor> decompressor_;
     uint64_t total_out_{ 0 };
     bool done_{ false };
     bool failed_{ false };
@@ -965,15 +969,15 @@ private:
     size_t activeRow_{ 0 };
     bool pipeline_{ false };
     std::array<bool, 2> busy_{ false, false };
-    std::deque<PipelineJob> jobs_;
+    pibp::Deque<PipelineJob> jobs_;
     std::mutex pipelineMutex_;
     std::condition_variable pipelineWorkCv_;
     std::condition_variable pipelineDoneCv_;
     std::thread pipelineWorker_;
-    std::unique_ptr<UnfilterStripWorkers> pipelineStrips_;
+    pibp::UniquePtr<UnfilterStripWorkers> pipelineStrips_;
     std::exception_ptr error_;
     bool stop_{ false };
-    std::unique_ptr<uint8_t[]> passRaw_;
+    pibp::UniqueArray<uint8_t> passRaw_;
     size_t passRawCapacity_{ 0 };
 };
 
@@ -992,7 +996,7 @@ struct PibpInfo
 };
 
 bool
-parse_pibp(const std::vector<uint8_t>& data, PibpInfo& info)
+parse_pibp(const pibp::Vector<uint8_t>& data, PibpInfo& info)
 {
     if (data.size() < 24 || data[0] != 1) {
         return false;
@@ -1119,7 +1123,7 @@ class FrameDecodePool
 {
 public:
     FrameDecodePool(size_t workers,
-                    std::vector<RawBuffer>& outputs,
+                    pibp::Vector<RawBuffer>& outputs,
                     size_t maxPending,
                     size_t compressedBudget,
                     size_t workBudget)
@@ -1200,7 +1204,7 @@ public:
 private:
     void run()
     {
-        std::unique_ptr<FrameDecoderState> decoder;
+        pibp::UniquePtr<FrameDecoderState> decoder;
         for (;;) {
             FrameDecodeTask task;
             bool decodeTask = false;
@@ -1232,7 +1236,7 @@ private:
             if (decodeTask) {
                 try {
                     if (!decoder) {
-                        decoder.reset(new FrameDecoderState());
+                        decoder.reset(pibp::allocate_object<FrameDecoderState>());
                     }
                     decode_frame_rectangle(
                         task.compressed, task.width, task.height,
@@ -1275,14 +1279,14 @@ private:
         threads_.clear();
     }
 
-    std::vector<RawBuffer>* outputs_;
+    pibp::Vector<RawBuffer>* outputs_;
     size_t maxPending_;
     size_t budget_;
     size_t workBudget_;
     std::mutex mutex_;
     std::condition_variable condition_;
-    std::deque<FrameDecodeTask> queue_;
-    std::vector<std::thread> threads_;
+    pibp::Deque<FrameDecodeTask> queue_;
+    pibp::Vector<std::thread> threads_;
     size_t pendingCount_{ 0 };
     size_t activeBytes_{ 0 };
     size_t activeRawBytes_{ 0 };
@@ -1293,15 +1297,15 @@ private:
 
 void
 decode_animation_frames(Image& image,
-                        std::vector<RawBuffer>& frameData,
+                        pibp::Vector<RawBuffer>& frameData,
                         uint8_t interlace,
                         uint64_t& totalRaw,
                         size_t threads)
 {
     // The caller seeds totalRaw with the default image's raw size.
-    std::vector<size_t> indices;
+    pibp::Vector<size_t> indices;
     indices.reserve(image.frames.size());
-    std::vector<size_t> rawSizes(image.frames.size(), 0);
+    pibp::Vector<size_t> rawSizes(image.frames.size(), 0);
     const uint64_t bitsPerPixel =
         static_cast<uint64_t>(image.channels) * image.bitDepth;
     for (size_t i = 0; i < image.frames.size(); ++i) {
@@ -1342,7 +1346,7 @@ decode_animation_frames(Image& image,
         }
         return;
     }
-    std::vector<RawBuffer> decoded(image.frames.size());
+    pibp::Vector<RawBuffer> decoded(image.frames.size());
     FrameDecodePool pool(workers, decoded, workers * 2U,
                          MAX_APNG_FRAME_DECODE_BYTES,
                          MAX_APNG_FRAME_DECODE_WORK_BYTES);
@@ -1430,12 +1434,15 @@ validate_palette_indices(const Image& image, uint32_t paletteEntries)
 
 struct PidbDecodeContext
 {
-    const std::vector<pidb_block>* blocks{ nullptr };
+    const pibp::Vector<pidb_block>* blocks{ nullptr };
     uint32_t* adlers{ nullptr };
     const uint8_t* rawBase{ nullptr };
     size_t rowBytes{ 0 };
     uint8_t bytesPerPixel{ 1 };
     size_t maxGroupSize{ 0 };
+    // Allocator captured from the decoding operation so pidb worker scratch
+    // buffers use the same context allocator as the rest of the decode.
+    pibp::AllocatorCallbacks allocator{};
     // 0 = none, 1 = allocation failure in worker_init, 2 = exception while
     // decoding a group.  Read after pidb_run() returns.
     std::atomic<int> failureKind{ 0 };
@@ -1452,7 +1459,7 @@ enum class DecodeChunkedStatus
 struct PidbDecodeState
 {
     RawDecompressor decoder;
-    std::unique_ptr<uint8_t[]> filtered;
+    pibp::UniqueArray<uint8_t> filtered;
 };
 
 struct PidbContextDeleter
@@ -1471,9 +1478,12 @@ pidb_decode_worker_init(void** state, uint32_t workerIndex, void* userdata)
     (void)workerIndex;
     PidbDecodeContext* context =
         static_cast<PidbDecodeContext*>(userdata);
+    pibp::AllocatorScope allocator_scope(context->allocator);
     try {
-        std::unique_ptr<PidbDecodeState> value(new PidbDecodeState());
-        value->filtered.reset(new uint8_t[context->maxGroupSize]);
+        pibp::UniquePtr<PidbDecodeState> value =
+            pibp::make_unique_custom<PidbDecodeState>();
+        value->filtered =
+            pibp::make_array_unique<uint8_t>(context->maxGroupSize);
         *state = value.release();
         return 0;
     } catch (...) {
@@ -1486,8 +1496,10 @@ void
 pidb_decode_worker_free(void* state, uint32_t workerIndex, void* userdata)
 {
     (void)workerIndex;
-    (void)userdata;
-    delete static_cast<PidbDecodeState*>(state);
+    const PidbDecodeContext* context =
+        static_cast<const PidbDecodeContext*>(userdata);
+    pibp::AllocatorScope allocator_scope(context->allocator);
+    pibp::destroy_object(static_cast<PidbDecodeState*>(state));
 }
 
 int
@@ -1502,7 +1514,7 @@ pidb_decode_inflate_impl(const void* input,
     const PidbDecodeContext* context =
         static_cast<const PidbDecodeContext*>(userdata);
     PidbDecodeState* state = static_cast<PidbDecodeState*>(workerState);
-    const std::vector<pidb_block>& blocks = *context->blocks;
+    const pibp::Vector<pidb_block>& blocks = *context->blocks;
     const uintptr_t outputAddress =
         reinterpret_cast<uintptr_t>(static_cast<uint8_t*>(output));
     const uintptr_t baseAddress =
@@ -1581,12 +1593,21 @@ pidb_decode_inflate(const void* input,
                     void* workerState,
                     void* userdata)
 {
+    PidbDecodeContext* context =
+        static_cast<PidbDecodeContext*>(userdata);
+    pibp::AllocatorScope allocator_scope(context->allocator);
     try {
         return pidb_decode_inflate_impl(input, inputSize, output, outputSize,
                                         actualOutput, workerState, userdata);
+    } catch (const std::bad_alloc&) {
+        context->failureKind.store(1, std::memory_order_relaxed);
+        return 9;
+    } catch (const internal_error& error) {
+        context->failureKind.store(
+            error.code() == PIBP_OUT_OF_MEMORY ? 1 : 2,
+            std::memory_order_relaxed);
+        return 9;
     } catch (...) {
-        PidbDecodeContext* context =
-            static_cast<PidbDecodeContext*>(userdata);
         context->failureKind.store(2, std::memory_order_relaxed);
         return 9;
     }
@@ -1600,8 +1621,8 @@ pidb_decode_inflate(const void* input,
 DecodeChunkedStatus
 decode_chunked(const Image& image,
                const RawBuffer& compressed,
-               std::vector<uint32_t>& chunkSizes,
-               std::vector<uint8_t>& pibpData,
+               pibp::Vector<uint32_t>& chunkSizes,
+               pibp::Vector<uint8_t>& pibpData,
                size_t filteredSize,
                size_t threadLimit,
                RawBuffer& raw,
@@ -1650,9 +1671,9 @@ decode_chunked(const Image& image,
     chunkSizes.shrink_to_fit();
 
     const size_t stride = rowBytes + 1;
-    std::vector<pidb_block> blocks;
+    pibp::Vector<pidb_block> blocks;
     blocks.reserve(info.entryCount);
-    std::vector<uint32_t> adlers;
+    pibp::Vector<uint32_t> adlers;
     adlers.reserve(info.entryCount);
     uint64_t rows = 0;
     size_t filteredOffset = 0;
@@ -1736,6 +1757,7 @@ decode_chunked(const Image& image,
     decodeContext.rowBytes = rowBytes;
     decodeContext.bytesPerPixel = bytesPerPixel;
     decodeContext.maxGroupSize = maxGroupSize;
+    decodeContext.allocator = pibp::current_allocator();
 
     pidb_config config;
     std::memset(&config, 0, sizeof(config));
@@ -1839,16 +1861,18 @@ struct FileReader
 
     explicit FileReader(const fs::path& path)
     {
-        sourceName = path.string();
+        const std::string displayName = path.u8string();
+        sourceName = displayName.c_str();
 #ifdef _WIN32
         std::error_code error;
         const fs::file_status status = fs::symlink_status(path, error);
         if (error || !fs::is_regular_file(status)) {
-            pibp::raise(PIBP_IO_ERROR, "'" + sourceName + "' is not a regular file");
+            pibp::raise(PIBP_IO_ERROR, "'" + displayName
+                                     + "' is not a regular file");
         }
         const uint64_t size = fs::file_size(path, error);
         if (error) {
-            pibp::raise(PIBP_IO_ERROR, "cannot stat '" + sourceName + "': "
+            pibp::raise(PIBP_IO_ERROR, "cannot stat '" + displayName + "': "
                                      + error.message());
         }
         if (size > MAX_INPUT_BYTES) {
@@ -1856,7 +1880,7 @@ struct FileReader
         }
         file = _wfopen(path.wstring().c_str(), L"rb");
         if (file == nullptr) {
-            pibp::raise(PIBP_IO_ERROR, "cannot open '" + sourceName + "': "
+            pibp::raise(PIBP_IO_ERROR, "cannot open '" + displayName + "': "
                                      + std::strerror(errno));
         }
         remaining = size;
@@ -1901,6 +1925,14 @@ struct FileReader
             ::close(descriptor);
             pibp::raise(PIBP_IO_ERROR, "input is too large");
         }
+#ifdef O_NONBLOCK
+        // The descriptor was opened non-blocking only so a FIFO cannot hang
+        // before fstat().  Restore blocking semantics for regular-file reads.
+        const int status_flags = ::fcntl(descriptor, F_GETFL);
+        if (status_flags >= 0) {
+            (void)::fcntl(descriptor, F_SETFL, status_flags & ~O_NONBLOCK);
+        }
+#endif
         file = ::fdopen(descriptor, "rb");
         if (file == nullptr) {
             const int saved = errno;
@@ -1912,6 +1944,16 @@ struct FileReader
         fileSize = remaining;
 #endif
     }
+
+    explicit FileReader(StreamInput& input)
+    {
+        stream = &input;
+        isStream = true;
+        sourceName = "input callback";
+        streamBuffer = pibp::make_array_unique<uint8_t>(READ_BUFFER_BYTES);
+    }
+
+    bool is_stream() const noexcept { return isStream; }
 
     ~FileReader()
     {
@@ -1931,6 +1973,9 @@ struct FileReader
     // piBP falls back to the full header scan.
     bool tail_has_pibp(uint32_t height, uint32_t interlace)
     {
+        if (isStream) {
+            return false;
+        }
         if (fileSize < 24) {
             return false;
         }
@@ -1944,7 +1989,7 @@ struct FileReader
         }
         const size_t windowSize = static_cast<size_t>(window);
         const uint8_t* tail = nullptr;
-        std::vector<uint8_t> fileTail;
+        pibp::Vector<uint8_t> fileTail;
         if (isMemory) {
             if (memory == nullptr) {
                 pibp::raise(PIBP_IO_ERROR, "cannot read input");
@@ -2088,24 +2133,101 @@ struct FileReader
         return found;
     }
 
-    uint64_t total_size() const { return fileSize; }
+    uint64_t total_size() const
+    {
+        return isStream ? MAX_INPUT_BYTES : fileSize;
+    }
+
+    void read_stream_exact(void* data, size_t size, const char* what)
+    {
+        auto* out = static_cast<uint8_t*>(data);
+        while (size != 0) {
+            if (streamPos == streamLength) {
+                if (streamEof) {
+                    pibp::raise(PIBP_INVALID_PNG,
+                                pibp::String("truncated PNG ") + what);
+                }
+                if (streamConsumed > MAX_INPUT_BYTES) {
+                    pibp::raise(PIBP_IO_ERROR, "input is too large");
+                }
+                const size_t got = stream->read(
+                    streamBuffer.get(), READ_BUFFER_BYTES);
+                if (got > READ_BUFFER_BYTES) {
+                    pibp::raise(PIBP_IO_ERROR, "cannot read input");
+                }
+                if (got > MAX_INPUT_BYTES - streamConsumed) {
+                    pibp::raise(PIBP_IO_ERROR, "input is too large");
+                }
+                streamConsumed += got;
+                if (got == 0) {
+                    streamEof = true;
+                    continue;
+                }
+                streamPos = 0;
+                streamLength = got;
+                continue;
+            }
+            const size_t available = streamLength - streamPos;
+            const size_t take = std::min(available, size);
+            std::memcpy(out, streamBuffer.get() + streamPos, take);
+            streamPos += take;
+            out += take;
+            size -= take;
+        }
+    }
+
+    void check_no_trailing_data()
+    {
+        if (!isStream) {
+            if (remaining != 0) {
+                pibp::raise(PIBP_INVALID_PNG,
+                            "trailing data after PNG IEND");
+            }
+            return;
+        }
+        if (streamPos != streamLength) {
+            pibp::raise(PIBP_INVALID_PNG, "trailing data after PNG IEND");
+        }
+        if (streamEof) {
+            return;
+        }
+        if (streamConsumed > MAX_INPUT_BYTES) {
+            pibp::raise(PIBP_IO_ERROR, "input is too large");
+        }
+        const size_t got = stream->read(streamBuffer.get(), READ_BUFFER_BYTES);
+        if (got > READ_BUFFER_BYTES) {
+            pibp::raise(PIBP_IO_ERROR, "cannot read input");
+        }
+        if (got > MAX_INPUT_BYTES - streamConsumed) {
+            pibp::raise(PIBP_IO_ERROR, "input is too large");
+        }
+        streamConsumed += got;
+        if (got != 0) {
+            pibp::raise(PIBP_INVALID_PNG, "trailing data after PNG IEND");
+        }
+        streamEof = true;
+    }
 
     void read_exact(void* data, size_t size, const char* what)
     {
+        if (isStream) {
+            read_stream_exact(data, size, what);
+            return;
+        }
         if (size > remaining) {
-            pibp::raise(PIBP_INVALID_PNG, std::string("truncated PNG ") + what);
+            pibp::raise(PIBP_INVALID_PNG, pibp::String("truncated PNG ") + what);
         }
         if (size != 0) {
             if (isMemory) {
                 if (memory == nullptr || memoryPos > memorySize
                     || size > memorySize - memoryPos) {
                     pibp::raise(PIBP_IO_ERROR, 
-                        std::string("cannot read PNG ") + what);
+                        pibp::String("cannot read PNG ") + what);
                 }
                 std::memcpy(data, memory + memoryPos, size);
                 memoryPos += size;
             } else if (std::fread(data, 1, size, file) != size) {
-                pibp::raise(PIBP_IO_ERROR, std::string("cannot read PNG ")
+                pibp::raise(PIBP_IO_ERROR, pibp::String("cannot read PNG ")
                                          + what);
             }
         }
@@ -2119,7 +2241,14 @@ struct FileReader
     size_t memorySize{ 0 };
     size_t memoryPos{ 0 };
     bool isMemory{ false };
-    std::string sourceName;
+    bool isStream{ false };
+    StreamInput* stream{ nullptr };
+    pibp::UniqueArray<uint8_t> streamBuffer;
+    size_t streamPos{ 0 };
+    size_t streamLength{ 0 };
+    bool streamEof{ false };
+    uint64_t streamConsumed{ 0 };
+    pibp::String sourceName;
 };
 
 }  // namespace
@@ -2147,10 +2276,10 @@ read_png_from_reader(FileReader& reader, const ReadOptions& options)
     uint32_t nextSequence = 0;
     uint32_t frameControlCount = 0;
     uint32_t paletteEntries = 0;
-    std::vector<uint32_t> idatSizes;
+    pibp::Vector<uint32_t> idatSizes;
     RawBuffer compressed;
-    std::vector<uint8_t> pibpData;
-    std::vector<RawBuffer> frameData;
+    pibp::Vector<uint8_t> pibpData;
+    pibp::Vector<RawBuffer> frameData;
     constexpr size_t NO_FRAME = std::numeric_limits<size_t>::max();
     size_t currentFrame = NO_FRAME;
     bool currentFrameHasData = false;
@@ -2164,7 +2293,7 @@ read_png_from_reader(FileReader& reader, const ReadOptions& options)
     // performs the tail check once the image height is known.
     uint64_t scannedIdatBytes = 0;
     bool bufferedPibp = false;
-    std::unique_ptr<RowInflate> streamDecoder;
+    pibp::UniquePtr<RowInflate> streamDecoder;
     bool bufferedDecodeCandidate = false;
     bool bufferedDecode = false;
     // IDAT setup is delayed until the first IDAT chunk so APNG metadata and
@@ -2174,11 +2303,12 @@ read_png_from_reader(FileReader& reader, const ReadOptions& options)
     uint64_t animationCompressedBytes = 0;
     const size_t decodeThreads = thread_count(options.threads);
     // decodedFrames must outlive framePool because workers write into it.
-    std::vector<RawBuffer> decodedFrames;
-    std::unique_ptr<FrameDecodePool> framePool;
+    pibp::Vector<RawBuffer> decodedFrames;
+    pibp::UniquePtr<FrameDecodePool> framePool;
     size_t framePoolWorkers = 0;
-    std::unique_ptr<FrameDecoderState> singleFrameDecoder;
-    std::unique_ptr<uint8_t[]> readBuffer(new uint8_t[READ_BUFFER_BYTES]);
+    pibp::UniquePtr<FrameDecoderState> singleFrameDecoder;
+    pibp::UniqueArray<uint8_t> readBuffer =
+        pibp::make_array_unique<uint8_t>(READ_BUFFER_BYTES);
 
     auto read_discard = [&](size_t size, uint32_t& crc) {
         while (size != 0) {
@@ -2201,7 +2331,7 @@ read_png_from_reader(FileReader& reader, const ReadOptions& options)
             image.raw.prefault();
         }
         animationRawBytes = rawBytes;
-        streamDecoder.reset(new RowInflate);
+        streamDecoder.reset(pibp::allocate_object<RowInflate>());
         // Animated input parallelizes across frames in the frame pool, so
         // keep the default image stream on one thread.
         streamDecoder->init(image.width, image.height, image.bitDepth,
@@ -2222,7 +2352,8 @@ read_png_from_reader(FileReader& reader, const ReadOptions& options)
         animationRawBytes += rawSize;
         if (decodeThreads <= 1) {
             if (!singleFrameDecoder) {
-                singleFrameDecoder.reset(new FrameDecoderState());
+                singleFrameDecoder.reset(
+                    pibp::allocate_object<FrameDecoderState>());
             }
             decode_frame_rectangle(
                 frameData[index], frame.width, frame.height,
@@ -2240,7 +2371,7 @@ read_png_from_reader(FileReader& reader, const ReadOptions& options)
             }
             expectedFrames = std::max<size_t>(1, expectedFrames);
             framePoolWorkers = std::min(decodeThreads, expectedFrames);
-            framePool.reset(new FrameDecodePool(
+            framePool.reset(pibp::allocate_object<FrameDecodePool>(
                 framePoolWorkers, decodedFrames, framePoolWorkers * 2U,
                 MAX_APNG_FRAME_DECODE_BYTES,
                 MAX_APNG_FRAME_DECODE_WORK_BYTES));
@@ -2280,6 +2411,10 @@ read_png_from_reader(FileReader& reader, const ReadOptions& options)
         bool fdatStored = false;
         bool fdatHasSequence = false;
         uint32_t fdatSequence = 0;
+        // If streaming decode throws while consuming IDAT bytes, finish
+        // hashing the chunk first so a bad CRC is reported as the chunk error
+        // instead of a misleading decompression diagnostic.
+        std::exception_ptr pendingDecodeError;
 
         if (type_is(chunk.type, "IDAT")) {
             if (!haveHeader) {
@@ -2306,13 +2441,20 @@ read_png_from_reader(FileReader& reader, const ReadOptions& options)
                     pibp::raise(PIBP_INVALID_PNG, "PNG compressed data is too large");
                 }
                 idatBytes += length;
+                idatSizes.push_back(length);
                 size_t left = length;
                 while (left != 0) {
                     const size_t count =
                         std::min<size_t>(left, READ_BUFFER_BYTES);
                     reader.read_exact(readBuffer.get(), count, "IDAT data");
                     crc = crc32_bytes(crc, readBuffer.get(), count);
-                    streamDecoder->feed(readBuffer.get(), count);
+                    if (!pendingDecodeError) {
+                        try {
+                            streamDecoder->feed(readBuffer.get(), count);
+                        } catch (...) {
+                            pendingDecodeError = std::current_exception();
+                        }
+                    }
                     left -= count;
                 }
             } else {
@@ -2440,6 +2582,9 @@ read_png_from_reader(FileReader& reader, const ReadOptions& options)
         reader.read_exact(crcBytes, sizeof(crcBytes), "chunk CRC");
         if (crc != load_be32(crcBytes)) {
             pibp::raise(PIBP_INVALID_PNG, "bad CRC in PNG chunk " + type_string(chunk.type));
+        }
+        if (pendingDecodeError) {
+            std::rethrow_exception(pendingDecodeError);
         }
 
         if (!haveHeader && !type_is(chunk.type, "IHDR")) {
@@ -2575,8 +2720,10 @@ read_png_from_reader(FileReader& reader, const ReadOptions& options)
         } else if (type_is(chunk.type, "IDAT")) {
             // The data was streamed directly into `compressed` above.
         } else if (type_is(chunk.type, "piBP")) {
-            // The header scan should have selected the buffered path.
-            if (!bufferedPibp) {
+            // The header scan should have selected the buffered path for
+            // seekable inputs.  Streaming callbacks decode the IDAT stream
+            // incrementally and validate the piBP layout after IDAT instead.
+            if (!bufferedPibp && !reader.is_stream()) {
                 pibp::raise(PIBP_INVALID_PNG,
                     "misplaced PNG piBP chunk (it must immediately precede IEND)");
             }
@@ -2723,9 +2870,7 @@ read_png_from_reader(FileReader& reader, const ReadOptions& options)
     if (!haveHeader || !sawIdat || !sawEnd) {
         pibp::raise(PIBP_INVALID_PNG, "incomplete PNG file");
     }
-    if (reader.remaining != 0) {
-        pibp::raise(PIBP_INVALID_PNG, "trailing data after PNG IEND");
-    }
+    reader.check_no_trailing_data();
     if (image.colorType == 3 && !havePalette) {
         pibp::raise(PIBP_INVALID_PNG, "palette PNG without PLTE");
     }
@@ -2763,6 +2908,74 @@ read_png_from_reader(FileReader& reader, const ReadOptions& options)
         streamDecoder.reset();
         frameData.clear();
         frameData.shrink_to_fit();
+        if (sawPibp) {
+            if (frameInterlace != 0) {
+                pibp::raise(PIBP_UNSUPPORTED_FEATURE,
+                    "piBP metadata on an interlaced image is not supported");
+            }
+            if (pibpData.empty()) {
+                pibp::raise(PIBP_INVALID_PNG, "empty piBP metadata");
+            }
+            PibpInfo info;
+            if (!parse_pibp(pibpData, info) || info.entryCount < 2
+                || info.total != filteredSize
+                || idatSizes.size() != info.entryCount) {
+                pibp::raise(PIBP_INVALID_PNG,
+                            "invalid or corrupt piBP metadata");
+            }
+            const size_t stride = image.rowBytes + 1U;
+            const uint64_t maxGroup =
+                std::max<uint64_t>(info.chunkSize, stride)
+                + GROUP_MERGE_SLACK;
+            uint64_t rows = 0;
+            uint64_t filteredOffset = 0;
+            uint64_t compressedOffset = 2;
+            for (size_t i = 0; i < info.entryCount; ++i) {
+                const uint8_t* entry = info.entries + i * 16U;
+                const uint64_t offset = load_be64(entry);
+                const uint32_t compressedSize = load_be32(entry + 8);
+                const uint32_t uncompressedSize = load_be32(entry + 12);
+                uint64_t expectedChunk = compressedSize;
+                if (i == 0) {
+                    expectedChunk += 2;
+                }
+                if (i + 1 == info.entryCount) {
+                    expectedChunk += 4;
+                }
+                if (i < idatSizes.size()
+                    && idatSizes[i] != expectedChunk) {
+                    pibp::raise(PIBP_INVALID_PNG,
+                                "invalid or corrupt piBP metadata");
+                }
+                if (offset != compressedOffset || compressedSize == 0
+                    || uncompressedSize == 0
+                    || uncompressedSize % stride != 0
+                    || uncompressedSize > maxGroup) {
+                    pibp::raise(PIBP_INVALID_PNG,
+                                "invalid or corrupt piBP metadata");
+                }
+                const uint64_t groupRows = uncompressedSize / stride;
+                if (groupRows > static_cast<uint64_t>(image.height) - rows
+                    || filteredOffset + uncompressedSize > filteredSize) {
+                    pibp::raise(PIBP_INVALID_PNG,
+                                "invalid or corrupt piBP metadata");
+                }
+                const uint64_t end = offset + compressedSize;
+                if (end > idatBytes) {
+                    pibp::raise(PIBP_INVALID_PNG,
+                                "invalid or corrupt piBP metadata");
+                }
+                rows += groupRows;
+                filteredOffset += uncompressedSize;
+                compressedOffset = end;
+            }
+            if (rows != image.height || filteredOffset != filteredSize
+                || compressedOffset + 4 != idatBytes) {
+                pibp::raise(PIBP_INVALID_PNG,
+                            "invalid or corrupt piBP metadata");
+            }
+            image.pibpChunks = info.entryCount;
+        }
         validate_palette_indices(image, paletteEntries);
         return image;
     }
@@ -2942,6 +3155,14 @@ read_png_memory(const uint8_t* data,
 {
     initialize_backends();
     FileReader reader(data, size);
+    return read_png_from_reader(reader, options);
+}
+
+Image
+read_png_stream(StreamInput& input, const ReadOptions& options)
+{
+    initialize_backends();
+    FileReader reader(input);
     return read_png_from_reader(reader, options);
 }
 

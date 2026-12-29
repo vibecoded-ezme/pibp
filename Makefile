@@ -45,7 +45,18 @@ ZIG ?= zig
 CLANG ?= clang
 CLANGXX ?= clang++
 MUSL_CROSS ?=
-MUSL_TRIPLE ?= x86_64-linux-musl
+HOST_ARCH := $(shell uname -m 2>/dev/null || echo x86_64)
+ifeq ($(filter aarch64 arm64,$(HOST_ARCH)),)
+MUSL_DEFAULT_TRIPLE := $(if $(filter x86_64 amd64,$(HOST_ARCH)),x86_64-linux-musl,$(HOST_ARCH)-linux-musl)
+else
+MUSL_DEFAULT_TRIPLE := aarch64-linux-musl
+endif
+MUSL_TRIPLE ?= $(MUSL_DEFAULT_TRIPLE)
+ifeq ($(OS),Windows_NT)
+EXE := .exe
+else
+EXE :=
+endif
 export ZIG
 
 STATIC ?= 0
@@ -116,7 +127,8 @@ install: all
 		--prefix "$(PREFIX)" --component pibp
 
 musl:
-	$(Q)$(MAKE) V=$(V) STATIC=1 MIMALLOC=$(MUSL_MIMALLOC) \
+	$(Q)MUSL_TRIPLE="$(MUSL_TRIPLE)" \
+		$(MAKE) V=$(V) STATIC=1 MIMALLOC=$(MUSL_MIMALLOC) \
 		TOOLCHAIN="$(abspath cmake/musl-zig.cmake)" \
 		BUILD_DIR="$(MUSL_BUILD_DIR)" all
 
@@ -147,8 +159,8 @@ install-musl-clang: musl-clang
 		--prefix "$(PREFIX)" --component pibp
 
 test: all
-	@printf '  TEST    %s\n' "$(BUILD_DIR)/pibp"
-	$(Q)python3 tests/integration.py "$(BUILD_DIR)/pibp"
+	@printf '  TEST    %s\n' "$(BUILD_DIR)/pibp$(EXE)"
+	$(Q)python3 tests/integration.py "$(BUILD_DIR)/pibp$(EXE)"
 
 test-api: all
 	@printf '  TEST-API %s\n' "$(BUILD_DIR)"
@@ -198,7 +210,7 @@ help:
 	@printf '  %-20s %s [%s]\n' 'CLANG' 'clang executable for the clang musl build' '$(CLANG)'
 	@printf '  %-20s %s [%s]\n' 'CLANGXX' 'clang++ executable for the clang musl build' '$(CLANGXX)'
 	@printf '  %-20s %s [%s]\n' 'MUSL_CROSS' 'musl C++ cross toolchain root (clang)' '$(if $(MUSL_CROSS),$(MUSL_CROSS),(none))'
-	@printf '  %-20s %s [%s]\n' 'MUSL_TRIPLE' 'musl target triple (clang)' '$(MUSL_TRIPLE)'
+	@printf '  %-20s %s [%s]\n' 'MUSL_TRIPLE' 'musl target triple (Zig/clang)' '$(MUSL_TRIPLE)'
 	@printf '  %-20s %s [%s]\n' 'STATIC' 'Fully static executable (1/0)' '$(STATIC)'
 	@printf '  %-20s %s [%s]\n' 'SHARED' 'Build shared libpibp (1/0)' '$(SHARED)'
 	@printf '  %-20s %s [%s]\n' 'NATIVE' 'Build with -march=native (1/0)' '$(NATIVE)'

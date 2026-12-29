@@ -25,7 +25,7 @@ struct RawDecompressorState
     OneShotDecompressor& raw()
     {
         if (!raw_decoder) {
-            raw_decoder = std::make_unique<OneShotDecompressor>(format::raw);
+            raw_decoder = pibp::make_unique_custom<OneShotDecompressor>(format::raw);
         }
         return *raw_decoder;
     }
@@ -33,35 +33,41 @@ struct RawDecompressorState
     OneShotDecompressor& zlib()
     {
         if (!zlib_decoder) {
-            zlib_decoder = std::make_unique<OneShotDecompressor>(format::zlib);
+            zlib_decoder = pibp::make_unique_custom<OneShotDecompressor>(format::zlib);
         }
         return *zlib_decoder;
     }
 
-    std::unique_ptr<OneShotDecompressor> raw_decoder;
-    std::unique_ptr<OneShotDecompressor> zlib_decoder;
+    pibp::UniquePtr<OneShotDecompressor> raw_decoder;
+    pibp::UniquePtr<OneShotDecompressor> zlib_decoder;
 };
 
 RawCompressor::RawCompressor(int level)
 {
-    state_ = new (std::nothrow) RawCompressorState(level);
-    if (state_ == nullptr) {
+    try {
+        state_ = pibp::allocate_object<RawCompressorState>(level);
+    } catch (const std::bad_alloc&) {
         pibp::raise(PIBP_OUT_OF_MEMORY, "cannot initialize compression backend");
     }
 }
 
 RawCompressor::~RawCompressor()
 {
-    delete state_;
+    pibp::destroy_object(state_);
+    state_ = nullptr;
 }
 
 void
 RawCompressor::compress(const uint8_t* data,
                         size_t size,
-                        std::vector<uint8_t>& output)
+                        pibp::Vector<uint8_t>& output)
 {
     const size_t offset = output.size();
-    size_t capacity = std::max<size_t>(64, size + size / 8U + 128U);
+    const size_t extra = size / 8U + 128U;
+    if (size > std::numeric_limits<size_t>::max() - extra) {
+        pibp::raise(PIBP_INVALID_ARGUMENT, "compressed PNG chunk is too large");
+    }
+    size_t capacity = std::max<size_t>(64, size + extra);
     if (capacity > std::numeric_limits<size_t>::max() - offset) {
         pibp::raise(PIBP_INVALID_ARGUMENT, "compressed PNG chunk is too large");
     }
@@ -108,15 +114,17 @@ RawCompressor::compress(const uint8_t* data,
 
 RawDecompressor::RawDecompressor()
 {
-    state_ = new (std::nothrow) RawDecompressorState();
-    if (state_ == nullptr) {
+    try {
+        state_ = pibp::allocate_object<RawDecompressorState>();
+    } catch (const std::bad_alloc&) {
         pibp::raise(PIBP_OUT_OF_MEMORY, "cannot initialize decompression backend");
     }
 }
 
 RawDecompressor::~RawDecompressor()
 {
-    delete state_;
+    pibp::destroy_object(state_);
+    state_ = nullptr;
 }
 
 bool

@@ -204,13 +204,14 @@ buffer.
   concurrent modification.
 - The input file cannot be replaced by its own output.
 - Output is written to a unique same-directory file created with
-  `O_CREAT | O_EXCL`.  Candidate files are flushed and closed; only the
-  selected candidate is synced and then atomically renamed into place (the
-  losing candidates are deleted without syncing).  On Windows the replacement
-  uses `MoveFileExW` with replace and write-through flags.
-- The parent directory is synced on POSIX after a successful rename; Windows
-  relies on `MOVEFILE_WRITE_THROUGH` and does not separately sync the directory
-  entry.
+  `O_CREAT | O_EXCL` and owner-only mode `0600` on POSIX.  Candidate files are
+  flushed and closed; only the selected candidate is synced and then atomically
+  renamed into place (the losing candidates are deleted without syncing).  On
+  Windows the replacement uses `MoveFileExW` with replace and write-through
+  flags.
+- The parent directory is synced best-effort on POSIX after a successful
+  rename; Windows relies on `MOVEFILE_WRITE_THROUGH` and does not separately
+  sync the directory entry.
 - Temporary files are removed on handled failures.  A forced termination can
   still leave a same-directory temporary file behind.
 - For file output, the writer emits IDAT chunks in order from a bounded
@@ -259,7 +260,12 @@ buffer.
   zlib-only build all one-shot and streaming DEFLATE/checksum paths use that
   provider; in an ISA-L-only build ISA-L supplies one-shot, streaming, and
   checksum update paths; libdeflate alone supports only backend-only builds
-  because it has no streaming compression/decompression operations.
+  because it has no streaming compression/decompression operations.  Per-context
+  custom allocators use zlib's per-stream `zalloc`/`zfree`, libdeflate's
+  per-object allocator options, and explicit allocation of ISA-L state/level
+  buffers; provider registry/initialization state remains process/system
+  allocated.  The bundled `pidb` parallel decoder also uses system allocation
+  internally.
 - Row unfiltering is split into `src/unfilter.cpp` (dispatch),
   `src/unfilter_parallel.cpp` (strip wavefront and persistent strip workers),
   `src/unfilter_scalar.cpp` (portable fallback), `src/unfilter_x86.cpp`, and

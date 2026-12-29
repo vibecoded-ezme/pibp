@@ -57,9 +57,39 @@ constexpr std::array<uint8_t, 8> PNG_SIGNATURE{
     0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A
 };
 
+// PNG color-space chunks that must precede PLTE, and palette-dependent
+// chunks that must follow it when a PLTE chunk is present.
+bool
+chunk_precedes_plte(const Chunk& chunk)
+{
+    static constexpr std::array<std::array<char, 4>, 8> TYPES{ {
+        { 'c', 'H', 'R', 'M' },
+        { 'g', 'A', 'M', 'A' },
+        { 'i', 'C', 'C', 'P' },
+        { 's', 'B', 'I', 'T' },
+        { 's', 'R', 'G', 'B' },
+        { 'c', 'I', 'C', 'P' },
+        { 'm', 'D', 'C', 'V' },
+        { 'c', 'L', 'L', 'i' },
+    } };
+    for (const auto& type : TYPES) {
+        if (std::memcmp(chunk.type.data(), type.data(), 4) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool
+chunk_follows_plte(const Chunk& chunk)
+{
+    return std::memcmp(chunk.type.data(), "bKGD", 4) == 0
+        || std::memcmp(chunk.type.data(), "hIST", 4) == 0;
+}
+
 struct CompressedGroup
 {
-    std::vector<uint8_t> data;
+    pibp::Vector<uint8_t> data;
     uint32_t adler{ 0 };
     size_t uncompressedSize{ 0 };
 };
@@ -126,7 +156,7 @@ write_chunk(OutputWriter& out, const char type[4], const uint8_t* data, size_t s
 }
 
 void
-write_chunk(OutputWriter& out, const char type[4], const std::vector<uint8_t>& data)
+write_chunk(OutputWriter& out, const char type[4], const pibp::Vector<uint8_t>& data)
 {
     write_chunk(out, type, data.data(), data.size());
 }
@@ -144,12 +174,12 @@ zlib_header(int level)
     return static_cast<uint8_t>(header & 0xFFU);
 }
 
-std::vector<RowGroup>
+pibp::Vector<RowGroup>
 make_groups(const Image& image, size_t chunkSize, size_t cutoff)
 {
     const size_t stride = image.rowBytes + 1;
     const uint64_t total = static_cast<uint64_t>(stride) * image.height;
-    std::vector<RowGroup> groups;
+    pibp::Vector<RowGroup> groups;
 
     if (total <= cutoff) {
         groups.push_back(RowGroup{ 0, image.height, static_cast<size_t>(total) });
@@ -191,7 +221,7 @@ compress_stream(StreamCompressor& compressor,
                 const uint8_t* data,
                 size_t size,
                 flush_mode flush,
-                std::vector<uint8_t>& output,
+                pibp::Vector<uint8_t>& output,
                 size_t& used)
 {
     if (output.size() < 64ULL * 1024U) {
@@ -251,8 +281,8 @@ struct PaletteBuild
     static constexpr uint16_t EMPTY = 0xFFFF;
 
     std::array<uint16_t, TABLE_SIZE> table{};
-    std::vector<uint32_t> keys;
-    std::vector<PaletteEntry> entries;
+    pibp::Vector<uint32_t> keys;
+    pibp::Vector<PaletteEntry> entries;
 
     PaletteBuild()
     {
@@ -393,8 +423,8 @@ pack_palette_rows(const PaletteBuild& build,
     }
 }
 
-std::vector<uint8_t>
-build_trns(const std::vector<PaletteEntry>& entries)
+pibp::Vector<uint8_t>
+build_trns(const pibp::Vector<PaletteEntry>& entries)
 {
     size_t last = 0;
     bool found = false;
@@ -407,7 +437,7 @@ build_trns(const std::vector<PaletteEntry>& entries)
     if (!found) {
         return {};
     }
-    std::vector<uint8_t> data(last + 1, 255);
+    pibp::Vector<uint8_t> data(last + 1, 255);
     for (size_t i = 0; i <= last; ++i) {
         data[i] = entries[i].a;
     }
@@ -428,7 +458,7 @@ reduce_to_palette_impl(Image& image)
         || image.raw.size() != rowBytes * image.height) {
         return false;
     }
-    std::vector<size_t> frameRowBytes(image.frames.size(), 0);
+    pibp::Vector<size_t> frameRowBytes(image.frames.size(), 0);
     for (size_t i = 0; i < image.frames.size(); ++i) {
         const AnimationFrame& frame = image.frames[i];
         if (frame.defaultImage) {
@@ -494,13 +524,13 @@ reduce_to_palette_impl(Image& image)
         bitDepth = static_cast<uint8_t>(bitDepth << 1U);
     }
 
-    std::vector<uint8_t> palette(build.entries.size() * 3U);
+    pibp::Vector<uint8_t> palette(build.entries.size() * 3U);
     for (size_t i = 0; i < build.entries.size(); ++i) {
         palette[i * 3U] = build.entries[i].r;
         palette[i * 3U + 1U] = build.entries[i].g;
         palette[i * 3U + 2U] = build.entries[i].b;
     }
-    std::vector<uint8_t> transparency = build_trns(build.entries);
+    pibp::Vector<uint8_t> transparency = build_trns(build.entries);
 
     RawBuffer packedRaw;
     pack_palette_rows(build, image.raw.data(), image.rowBytes, image.width,
@@ -528,27 +558,8 @@ reduce_to_palette_impl(Image& image)
 
     // Standard color chunks must stay before PLTE.  Partition rather than
     // putting PLTE first so retained color metadata still follows PNG ordering.
-    auto precedes_plte = [](const Chunk& chunk) {
-        static constexpr std::array<std::array<char, 4>, 8> BEFORE{ {
-            { 'c', 'H', 'R', 'M' },
-            { 'g', 'A', 'M', 'A' },
-            { 'i', 'C', 'C', 'P' },
-            { 's', 'B', 'I', 'T' },
-            { 's', 'R', 'G', 'B' },
-            { 'c', 'I', 'C', 'P' },
-            { 'm', 'D', 'C', 'v' },
-            { 'c', 'L', 'L', 'i' },
-        } };
-        for (const std::array<char, 4>& type : BEFORE) {
-            if (std::memcmp(chunk.type.data(), type.data(), 4) == 0) {
-                return true;
-            }
-        }
-        return false;
-    };
-
-    std::vector<Chunk> prePlte;
-    std::vector<Chunk> postPlte;
+    pibp::Vector<Chunk> prePlte;
+    pibp::Vector<Chunk> postPlte;
     prePlte.reserve(8);
     postPlte.reserve(image.before.size());
     for (Chunk& chunk : image.before) {
@@ -570,14 +581,14 @@ reduce_to_palette_impl(Image& image)
                 continue;
             }
         }
-        if (precedes_plte(chunk)) {
+        if (chunk_precedes_plte(chunk)) {
             prePlte.push_back(std::move(chunk));
         } else {
             postPlte.push_back(std::move(chunk));
         }
     }
 
-    std::vector<Chunk> before;
+    pibp::Vector<Chunk> before;
     before.reserve(prePlte.size() + postPlte.size() + 2);
     for (Chunk& chunk : prePlte) {
         before.push_back(std::move(chunk));
@@ -608,9 +619,9 @@ reduce_to_palette_impl(Image& image)
 
 void
 build_fdat(RawCompressor& compressor,
-           const std::vector<uint8_t>& filtered,
+           const pibp::Vector<uint8_t>& filtered,
            uint8_t zlibHeaderByte,
-           std::vector<uint8_t>& stream)
+           pibp::Vector<uint8_t>& stream)
 {
     const size_t filteredSize = filtered.size();
     const uint32_t adler =
@@ -629,7 +640,7 @@ build_fdat(RawCompressor& compressor,
 }
 
 void
-write_fdat(OutputWriter& out, const std::vector<uint8_t>& stream, uint32_t& sequence)
+write_fdat(OutputWriter& out, const pibp::Vector<uint8_t>& stream, uint32_t& sequence)
 {
     const size_t size = stream.size();
     size_t offset = 0;
@@ -672,7 +683,7 @@ compress_group(const Image& image,
                StreamCompressor& compressor,
                FilterScratch* scratch,
                const FilterPlan& plan,
-               std::vector<uint8_t>& filtered,
+               pibp::Vector<uint8_t>& filtered,
                CompressedGroup& result)
 {
     filter_group(image, group, filterMode, filtered, scratch, plan);
@@ -690,7 +701,7 @@ compress_group(const Image& image,
 template <typename Emit>
 void
 compress_groups(const Image& image,
-                const std::vector<RowGroup>& groups,
+                const pibp::Vector<RowGroup>& groups,
                 int level,
                 int filterMode,
                 const FilterPlan& plan,
@@ -712,7 +723,7 @@ compress_groups(const Image& image,
 
     if (workers <= 1) {
         FilterScratch scratch;
-        std::vector<uint8_t> filtered;
+        pibp::Vector<uint8_t> filtered;
         CompressedGroup result;
         StreamCompressor compressor(
             level, deflate::cap_stream_sync_flush | deflate::cap_stream_finish);
@@ -729,8 +740,8 @@ compress_groups(const Image& image,
     // group immediately instead of waiting at a barrier for the slowest
     // group.  The main thread emits slots in group order and frees them for
     // reuse, so memory stays bounded and output order is unchanged.
-    std::vector<CompressedGroup> buffer(capacity);
-    std::vector<uint8_t> ready(capacity, 0);
+    pibp::Vector<CompressedGroup> buffer(capacity);
+    pibp::Vector<uint8_t> ready(capacity, 0);
 
     std::mutex stateMutex;
     std::condition_variable workCondition;
@@ -757,10 +768,10 @@ compress_groups(const Image& image,
     auto worker = [&]() {
         try {
             FilterScratch scratch;
-            std::vector<uint8_t> filtered;
-            std::unique_ptr<StreamCompressor> compressor;
+            pibp::Vector<uint8_t> filtered;
+            pibp::UniquePtr<StreamCompressor> compressor;
             try {
-                compressor = std::make_unique<StreamCompressor>(
+                compressor = pibp::make_unique_custom<StreamCompressor>(
                     level, deflate::cap_stream_sync_flush
                                | deflate::cap_stream_finish);
             } catch (...) {
@@ -800,7 +811,7 @@ compress_groups(const Image& image,
         }
     };
 
-    std::vector<std::thread> pool;
+    pibp::Vector<std::thread> pool;
     pool.reserve(workers);
     const auto stop_and_join = [&]() {
         {
@@ -879,14 +890,14 @@ sync_file_path(const fs::path& path)
         pibp::raise(PIBP_IO_ERROR, "cannot close output");
     }
 #else
-    int flags = O_RDONLY;
+    int flags = O_RDWR;
 #ifdef O_CLOEXEC
     flags |= O_CLOEXEC;
 #endif
 #ifdef O_NOFOLLOW
     flags |= O_NOFOLLOW;
 #endif
-    const int descriptor = ::open(path.string().c_str(), flags);
+    const int descriptor = ::open(path.c_str(), flags);
     if (descriptor < 0) {
         pibp::raise(PIBP_IO_ERROR, "cannot sync output");
     }
@@ -941,7 +952,7 @@ private:
 class MemoryOutputWriter final : public OutputWriter
 {
 public:
-    explicit MemoryOutputWriter(std::vector<uint8_t>& output)
+    explicit MemoryOutputWriter(pibp::Vector<uint8_t>& output)
         : output_(output)
     {
     }
@@ -959,7 +970,29 @@ public:
     }
 
 private:
-    std::vector<uint8_t>& output_;
+    pibp::Vector<uint8_t>& output_;
+};
+
+class SinkOutputWriter final : public OutputWriter
+{
+public:
+    explicit SinkOutputWriter(ByteSink& sink) : sink_(sink) {}
+
+    void write(const void* data, size_t size) override
+    {
+        if (size == 0) {
+            return;
+        }
+        const uint8_t* bytes = static_cast<const uint8_t*>(data);
+        sink_.write(bytes, size);
+        bytesWritten_ += size;
+    }
+
+    size_t bytes_written() const noexcept { return bytesWritten_; }
+
+private:
+    ByteSink& sink_;
+    size_t bytesWritten_{ 0 };
 };
 
 #ifndef _WIN32
@@ -977,7 +1010,7 @@ sync_parent_directory(const fs::path& path)
 #ifdef O_CLOEXEC
     flags |= O_CLOEXEC;
 #endif
-    const int descriptor = ::open(parent.string().c_str(), flags);
+    const int descriptor = ::open(parent.c_str(), flags);
     if (descriptor >= 0) {
         (void)::fsync(descriptor);
         ::close(descriptor);
@@ -1003,7 +1036,7 @@ write_ihdr(OutputWriter& out, const Image& image, uint8_t interlace)
 // temporary payload vector.
 void
 write_pibp_chunk(OutputWriter& out,
-                 const std::vector<PibpEntry>& entries,
+                 const pibp::Vector<PibpEntry>& entries,
                  size_t chunkSize,
                  uint64_t totalUncompressed)
 {
@@ -1072,20 +1105,22 @@ create_temp_file(const fs::path& path, fs::path& tempPath)
 #else
     const int pid = static_cast<int>(::getpid());
 #endif
-    const std::string tempPrefix =
-        path.string() + ".tmp." + std::to_string(pid) + ".";
+    const std::string suffixBase = ".tmp." + std::to_string(pid) + ".";
     for (unsigned attempt = 0; attempt < 1000; ++attempt) {
         const uint64_t counter =
             TEMP_COUNTER.fetch_add(1, std::memory_order_relaxed);
-        tempPath = fs::path(tempPrefix + std::to_string(counter));
+        tempPath = path;
+        tempPath += fs::path(suffixBase + std::to_string(counter));
         int descriptor;
 #ifdef _WIN32
-        descriptor = _wopen(tempPath.wstring().c_str(),
+        descriptor = _wopen(tempPath.c_str(),
                             _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY,
                             _S_IREAD | _S_IWRITE);
 #else
-        descriptor = ::open(tempPath.string().c_str(),
-                            O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+        // Create the temporary file private (0600) so spooled candidates and
+        // the atomically renamed output are not exposed to other local users.
+        descriptor = ::open(tempPath.c_str(),
+                            O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
 #endif
         if (descriptor >= 0) {
 #ifdef _WIN32
@@ -1103,13 +1138,13 @@ create_temp_file(const fs::path& path, fs::path& tempPath)
                 std::error_code ignored;
                 fs::remove(tempPath, ignored);
                 pibp::raise(PIBP_IO_ERROR, "cannot open temporary output: "
-                                         + std::string(std::strerror(saved)));
+                                         + pibp::String(std::strerror(saved)));
             }
             return file;
         }
         if (errno != EEXIST) {
             pibp::raise(PIBP_IO_ERROR, "cannot create temporary output: "
-                                     + std::string(std::strerror(errno)));
+                                     + pibp::String(std::strerror(errno)));
         }
     }
     pibp::raise(PIBP_IO_ERROR, "cannot create a unique temporary output file");
@@ -1191,7 +1226,7 @@ validate_image(const Image& image)
     }
     // PLTE is the only critical chunk stored in the chunk lists; emitting
     // another critical type would duplicate a structural chunk.
-    const auto reject_critical = [&](const std::vector<Chunk>& chunks) {
+    const auto reject_critical = [&](const pibp::Vector<Chunk>& chunks) {
         for (const Chunk& chunk : chunks) {
             if (chunk.type[0] >= 'A' && chunk.type[0] <= 'Z'
                 && !is_chunk_type(chunk, "PLTE")) {
@@ -1203,7 +1238,7 @@ validate_image(const Image& image)
     reject_critical(image.before);
     reject_critical(image.after);
     uint64_t ancillaryBytes = 0;
-    auto add_chunk_bytes = [&](const std::vector<Chunk>& chunks) {
+    auto add_chunk_bytes = [&](const pibp::Vector<Chunk>& chunks) {
         for (const Chunk& chunk : chunks) {
             const uint64_t size = chunk.data.size();
             if (size > MAX_ANCILLARY_CHUNK) {
@@ -1218,9 +1253,14 @@ validate_image(const Image& image)
     };
     add_chunk_bytes(image.before);
     add_chunk_bytes(image.after);
+    // PNG requires color-space chunks to precede PLTE and palette-dependent
+    // chunks (bKGD, hIST) to follow it.  Reject caller-supplied chunks in the
+    // wrong order rather than emitting a spec-invalid PNG.
     uint32_t paletteEntries = 0;
     bool havePalette = false;
     bool haveTrns = false;
+    size_t paletteIndex = 0;
+    size_t beforeIndex = 0;
     for (const Chunk& chunk : image.before) {
         if (is_chunk_type(chunk, "PLTE")) {
             if (havePalette) {
@@ -1246,6 +1286,7 @@ validate_image(const Image& image)
                             "PNG palette exceeds the bit depth");
             }
             havePalette = true;
+            paletteIndex = beforeIndex;
         } else if (is_chunk_type(chunk, "tRNS")) {
             if (haveTrns) {
                 pibp::raise(PIBP_INVALID_ARGUMENT,
@@ -1272,6 +1313,20 @@ validate_image(const Image& image)
                                 "PNG tRNS is not allowed for this color type");
             }
             haveTrns = true;
+        }
+        ++beforeIndex;
+    }
+    if (havePalette) {
+        for (size_t i = 0; i < image.before.size(); ++i) {
+            const Chunk& chunk = image.before[i];
+            if (i < paletteIndex && chunk_follows_plte(chunk)) {
+                pibp::raise(PIBP_INVALID_ARGUMENT,
+                            "PNG chunk must follow PLTE");
+            }
+            if (i > paletteIndex && chunk_precedes_plte(chunk)) {
+                pibp::raise(PIBP_INVALID_ARGUMENT,
+                            "PNG chunk must precede PLTE");
+            }
         }
     }
     for (const Chunk& chunk : image.after) {
@@ -1369,7 +1424,7 @@ encode_candidate_stream(OutputWriter& out,
                         const Image& image,
                         int filterMode,
                         const FilterPlan& plan,
-                        const std::vector<RowGroup>& groups,
+                        const pibp::Vector<RowGroup>& groups,
                         size_t chunkSize,
                         size_t poolThreads,
                         int level,
@@ -1403,7 +1458,7 @@ encode_candidate_stream(OutputWriter& out,
     const bool writePibp = pibpOutput && !interlaced && totalGroups > 1;
     uint64_t idatOffset = 0;
     uint64_t totalUncompressed = 0;
-    std::vector<PibpEntry> pibp;
+    pibp::Vector<PibpEntry> pibp;
     if (writePibp) {
         pibp.reserve(totalGroups);
     }
@@ -1474,10 +1529,10 @@ encode_candidate_stream(OutputWriter& out,
                    / 8U);
         StreamCompressor compressor(
             level, deflate::cap_stream_none_flush | deflate::cap_stream_finish);
-        std::vector<uint8_t> compressed;
+        pibp::Vector<uint8_t> compressed;
         size_t used = 0;
         RawBuffer passRaw;
-        std::vector<uint8_t> passFiltered;
+        pibp::Vector<uint8_t> passFiltered;
         FilterScratch scratch;
         scratch.prepare(image.rowBytes + 1);
         uint32_t singleAdler = adler32_bytes(0, nullptr, 0);
@@ -1521,7 +1576,7 @@ encode_candidate_stream(OutputWriter& out,
         // compressor instead of the streaming sync-flush path.
         CompressedGroup result;
         FilterScratch scratch;
-        std::vector<uint8_t> filtered;
+        pibp::Vector<uint8_t> filtered;
         filter_group(image, groups[0], filterMode, filtered, &scratch,
                      plan);
         const size_t filteredSize = filtered.size();
@@ -1540,7 +1595,7 @@ encode_candidate_stream(OutputWriter& out,
     // Keep non-APNG trailing ancillary data in place.  Frames are written
     // before them so fcTL/fdAT stay grouped directly after IDAT.
     if (image.animated) {
-        std::vector<size_t> frameIndices;
+        pibp::Vector<size_t> frameIndices;
         frameIndices.reserve(image.frames.size());
         for (size_t i = 0; i < image.frames.size(); ++i) {
             if (!image.frames[i].defaultImage) {
@@ -1550,8 +1605,8 @@ encode_candidate_stream(OutputWriter& out,
         auto build_frame_data = [&](const AnimationFrame& frame,
                                     FilterScratch& scratch,
                                     RawCompressor& compressor,
-                                    std::vector<uint8_t>& filtered,
-                                    std::vector<uint8_t>& fdat) {
+                                    pibp::Vector<uint8_t>& filtered,
+                                    pibp::Vector<uint8_t>& fdat) {
             if (interlaced) {
                 const size_t frameBytes = frame_row_bytes(image, frame);
                 std::array<int, 7> modes{};
@@ -1597,8 +1652,8 @@ encode_candidate_stream(OutputWriter& out,
         if (workers <= 1) {
             FilterScratch frameScratch;
             RawCompressor frameCompressor(level);
-            std::vector<uint8_t> frameFiltered;
-            std::vector<uint8_t> encoded;
+            pibp::Vector<uint8_t> frameFiltered;
+            pibp::Vector<uint8_t> encoded;
             uint64_t fdatBytes = 0;
             for (size_t index : frameIndices) {
                 const AnimationFrame& frame = image.frames[index];
@@ -1622,9 +1677,9 @@ encode_candidate_stream(OutputWriter& out,
             struct FrameResult
             {
                 bool ready{ false };
-                std::vector<uint8_t> data;
+                pibp::Vector<uint8_t> data;
             };
-            std::vector<FrameResult> results(frameCount);
+            pibp::Vector<FrameResult> results(frameCount);
             std::mutex frameMutex;
             std::condition_variable workCondition;
             std::condition_variable resultCondition;
@@ -1635,17 +1690,17 @@ encode_candidate_stream(OutputWriter& out,
             bool frameFailed = false;
             std::exception_ptr frameError;
             uint64_t totalFdatBytes = 0;
-            std::vector<std::vector<uint8_t>> freeBuffers;
+            pibp::Vector<pibp::Vector<uint8_t>> freeBuffers;
             freeBuffers.reserve(workers);
 
             auto worker = [&]() {
                 try {
                     FilterScratch scratch;
                     RawCompressor compressor(level);
-                    std::vector<uint8_t> filtered;
+                    pibp::Vector<uint8_t> filtered;
                     for (;;) {
                         size_t pos = 0;
-                        std::vector<uint8_t> encoded;
+                        pibp::Vector<uint8_t> encoded;
                         {
                             std::unique_lock<std::mutex> lock(frameMutex);
                             workCondition.wait(lock, [&]() {
@@ -1713,7 +1768,7 @@ encode_candidate_stream(OutputWriter& out,
                 }
             };
 
-            std::vector<std::thread> workerPool;
+            pibp::Vector<std::thread> workerPool;
             workerPool.reserve(workers);
             auto stop_and_join = [&]() {
                 {
@@ -1738,7 +1793,7 @@ encode_candidate_stream(OutputWriter& out,
             }
             try {
                 for (size_t pos = 0; pos < frameCount; ++pos) {
-                    std::vector<uint8_t> encoded;
+                    pibp::Vector<uint8_t> encoded;
                     bool failed = false;
                     {
                         std::unique_lock<std::mutex> lock(frameMutex);
@@ -1793,7 +1848,7 @@ encode_candidate(const fs::path& path,
                  const Image& image,
                  int filterMode,
                  const FilterPlan& plan,
-                 const std::vector<RowGroup>& groups,
+                 const pibp::Vector<RowGroup>& groups,
                  size_t chunkSize,
                  size_t poolThreads,
                  int level,
@@ -1826,11 +1881,11 @@ encode_candidate(const fs::path& path,
 }
 
 EncodeStats
-encode_candidate_memory(std::vector<uint8_t>& output,
+encode_candidate_memory(pibp::Vector<uint8_t>& output,
                         const Image& image,
                         int filterMode,
                         const FilterPlan& plan,
-                        const std::vector<RowGroup>& groups,
+                        const pibp::Vector<RowGroup>& groups,
                         size_t chunkSize,
                         size_t poolThreads,
                         int level,
@@ -1869,7 +1924,7 @@ encode_best_candidate(const Image& image,
                       const EncodeOptions& options,
                       EncodeFn&& encode)
 {
-    std::vector<int> requested = options.filters;
+    pibp::Vector<int> requested = options.filters;
     if (requested.empty()) {
         if (options.filter < FILTER_NONE || options.filter > FILTER_AUTO) {
             pibp::raise(PIBP_INVALID_ARGUMENT, "invalid filter strategy");
@@ -1889,7 +1944,7 @@ encode_best_candidate(const Image& image,
     const size_t cutoff = std::min(MAX_CHUNK, options.cutoff);
     const size_t poolThreads = thread_count(options.threads);
     const int level = std::max(0, std::min(9, options.level));
-    std::vector<RowGroup> groups;
+    pibp::Vector<RowGroup> groups;
     if (!options.interlace) {
         groups = make_groups(image, chunkSize, cutoff);
         if (options.pibpOutput && groups.size() > MAX_PIBP_ENTRIES) {
@@ -1903,7 +1958,7 @@ encode_best_candidate(const Image& image,
     }
 
     // Duplicates would only encode the same bytes twice.
-    std::vector<int> modes;
+    pibp::Vector<int> modes;
     modes.reserve(requested.size());
     for (int mode : requested) {
         if (std::find(modes.begin(), modes.end(), mode) == modes.end()) {
@@ -1914,7 +1969,7 @@ encode_best_candidate(const Image& image,
     // lz77 and lz77entropy share one greedy parse.  The first of the two is
     // encoded normally while also recording the other heuristic's row
     // decisions; the second then only applies filters.
-    std::vector<uint8_t> sharedDecisions;
+    pibp::Vector<uint8_t> sharedDecisions;
     size_t decisionProducer = modes.size();
     size_t decisionConsumer = modes.size();
     const auto lz77It = std::find(modes.begin(), modes.end(), FILTER_LZ77);
@@ -1933,9 +1988,9 @@ encode_best_candidate(const Image& image,
     // bigrams, bigent and conditionalentropy share one pair-count pass.  The
     // earliest of them records every requested decision; the others only
     // apply filters.
-    std::vector<uint8_t> bigramDecisions;
-    std::vector<uint8_t> bigentDecisions;
-    std::vector<uint8_t> conditionalDecisions;
+    pibp::Vector<uint8_t> bigramDecisions;
+    pibp::Vector<uint8_t> bigentDecisions;
+    pibp::Vector<uint8_t> conditionalDecisions;
     size_t bigramProducer = modes.size();
     bool wantBigrams = false;
     bool wantBigent = false;
@@ -1969,7 +2024,7 @@ encode_best_candidate(const Image& image,
         bigramProducer = modes.size();
     }
 
-    std::vector<EncodeStats> results;
+    pibp::Vector<EncodeStats> results;
     results.reserve(modes.size());
     size_t best = 0;
     for (size_t i = 0; i < modes.size(); ++i) {
@@ -2002,7 +2057,8 @@ encode_best_candidate(const Image& image,
             }
         }
         results.push_back(encode(i, modes[i], plan, groups, chunkSize,
-                                 poolThreads, level, options.interlace));
+                                 poolThreads, level, options.interlace,
+                                 modes.size()));
         if (results[i].outputBytes < results[best].outputBytes) {
             best = i;
         }
@@ -2030,23 +2086,24 @@ write_png(const fs::path& path, const Image& image, const EncodeOptions& options
     statusError.clear();
     if (fs::is_symlink(outputStatus)) {
         pibp::raise(PIBP_IO_ERROR, "refusing to write to a symlink: "
-                                 + path.string());
+                                 + path.u8string());
     }
     if (outputStatus.type() != fs::file_type::not_found
         && !fs::is_regular_file(outputStatus)) {
         pibp::raise(PIBP_IO_ERROR,
                     "refusing to replace a non-regular file: "
-                    + path.string());
+                    + path.u8string());
     }
 
-    std::vector<fs::path> temps;
+    pibp::Vector<fs::path> temps;
     CandidateResult result;
     try {
         result = encode_best_candidate(
             image, options,
             [&](size_t, int mode, const FilterPlan& plan,
-                const std::vector<RowGroup>& groups, size_t chunkSize,
-                size_t poolThreads, int level, bool interlaced) {
+                const pibp::Vector<RowGroup>& groups, size_t chunkSize,
+                size_t poolThreads, int level, bool interlaced,
+                size_t) {
                 fs::path temp;
                 const EncodeStats stats = encode_candidate(
                     path, image, mode, plan, groups, chunkSize, poolThreads,
@@ -2093,7 +2150,7 @@ write_png(const fs::path& path, const Image& image, const EncodeOptions& options
             std::error_code ignored;
             fs::remove(temp, ignored);
         }
-        pibp::raise(PIBP_IO_ERROR, "cannot replace '" + path.string()
+        pibp::raise(PIBP_IO_ERROR, "cannot replace '" + path.u8string()
                                  + "': " + renameError.message());
     }
 #ifndef _WIN32
@@ -2112,21 +2169,22 @@ write_png(const fs::path& path, const Image& image, const EncodeOptions& options
 EncodeStats
 write_png_memory(const Image& image,
                  const EncodeOptions& options,
-                 std::vector<uint8_t>& output)
+                 pibp::Vector<uint8_t>& output)
 {
     initialize_backends();
     validate_image(image);
     output.clear();
 
-    std::vector<uint8_t> bestOutput;
-    std::vector<uint8_t> candidateOutput;
+    pibp::Vector<uint8_t> bestOutput;
+    pibp::Vector<uint8_t> candidateOutput;
     size_t bestBytes = std::numeric_limits<size_t>::max();
     bool haveBest = false;
     const CandidateResult result = encode_best_candidate(
         image, options,
         [&](size_t, int mode, const FilterPlan& plan,
-            const std::vector<RowGroup>& groups, size_t chunkSize,
-            size_t poolThreads, int level, bool interlaced) {
+            const pibp::Vector<RowGroup>& groups, size_t chunkSize,
+            size_t poolThreads, int level, bool interlaced,
+            size_t) {
             const EncodeStats stats = encode_candidate_memory(
                 candidateOutput, image, mode, plan, groups, chunkSize,
                 poolThreads, level, interlaced, options.pibpOutput);
@@ -2138,6 +2196,113 @@ write_png_memory(const Image& image,
             return stats;
         });
     output = std::move(bestOutput);
+    return result.stats;
+}
+
+EncodeStats
+write_png_stream(const Image& image,
+                 const EncodeOptions& options,
+                 ByteSink& sink)
+{
+    initialize_backends();
+    validate_image(image);
+
+    pibp::Vector<fs::path> temps;
+    CandidateResult result;
+    try {
+        result = encode_best_candidate(
+            image, options,
+            [&](size_t index, int mode, const FilterPlan& plan,
+                const pibp::Vector<RowGroup>& groups, size_t chunkSize,
+                size_t poolThreads, int level, bool interlaced,
+                size_t candidateCount) {
+                if (candidateCount == 1) {
+                    SinkOutputWriter writer(sink);
+                    EncodeStats stats;
+                    stats.chunks = encode_candidate_stream(
+                        writer, image, mode, plan, groups, chunkSize,
+                        poolThreads, level, interlaced, options.pibpOutput);
+                    stats.outputBytes = writer.bytes_written();
+                    return stats;
+                }
+                std::error_code error;
+                fs::path base = fs::temp_directory_path(error);
+                if (error) {
+                    base = fs::path(".");
+                }
+                base /= "pibp-stream-candidate";
+                fs::path temp;
+                const EncodeStats stats = encode_candidate(
+                    base, image, mode, plan, groups, chunkSize, poolThreads,
+                    level, interlaced, options.pibpOutput, temp);
+                try {
+                    temps.push_back(std::move(temp));
+                } catch (...) {
+                    std::error_code ignored;
+                    fs::remove(temp, ignored);
+                    throw;
+                }
+                (void)index;
+                return stats;
+            });
+    } catch (...) {
+        for (const fs::path& temp : temps) {
+            std::error_code ignored;
+            fs::remove(temp, ignored);
+        }
+        throw;
+    }
+
+    if (!temps.empty()) {
+        const size_t best = result.best;
+        const fs::path& path = temps[best];
+#ifdef _WIN32
+        FILE* input = _wfopen(path.wstring().c_str(), L"rb");
+#else
+        FILE* input = std::fopen(path.c_str(), "rb");
+#endif
+        if (input == nullptr) {
+            for (const fs::path& temp : temps) {
+                std::error_code ignored;
+                fs::remove(temp, ignored);
+            }
+            pibp::raise(PIBP_IO_ERROR, "cannot open encoded candidate");
+        }
+        try {
+            pibp::UniqueArray<uint8_t> buffer =
+                pibp::make_array_unique<uint8_t>(64U * 1024U);
+            for (;;) {
+                const size_t got =
+                    std::fread(buffer.get(), 1, 64U * 1024U, input);
+                if (got == 0) {
+                    if (std::ferror(input)) {
+                        pibp::raise(PIBP_IO_ERROR,
+                                    "cannot read encoded candidate");
+                    }
+                    break;
+                }
+                sink.write(buffer.get(), got);
+            }
+            if (std::fclose(input) != 0) {
+                input = nullptr;
+                pibp::raise(PIBP_IO_ERROR, "cannot close encoded candidate");
+            }
+            input = nullptr;
+        } catch (...) {
+            if (input != nullptr) {
+                std::fclose(input);
+            }
+            for (const fs::path& temp : temps) {
+                std::error_code ignored;
+                fs::remove(temp, ignored);
+            }
+            throw;
+        }
+        for (const fs::path& temp : temps) {
+            std::error_code ignored;
+            fs::remove(temp, ignored);
+        }
+    }
     return result.stats;
 }
 

@@ -19,7 +19,7 @@ the bundled `include/pidb.h` engine; see
 | Memory | 31 GiB |
 | OS | Arch Linux, kernel 7.3.11-zen1 |
 | Compiler | GCC 16.2.1 |
-| pibp | 0.8.0 |
+| pibp | 0.8.1 |
 | Compression | zlib-ng 2.3.3, libdeflate 1.26 (ISA-L disabled) |
 | Storage | tmpfs |
 | Repetitions | five measured runs; best wall time |
@@ -27,7 +27,7 @@ the bundled `include/pidb.h` engine; see
 | Filter | auto (the default) |
 | Threads | `-p 0` (12 logical CPUs) unless stated otherwise |
 | Allocator | glibc malloc unless stated otherwise |
-| Date | 2026-12-28 |
+| Date | 2026-12-29 |
 
 The test images are two real-world files: a 4130x3024 RGB photograph
 (37.467 MB raw) and a 2374x1334 RGBA screenshot (12.668 MB raw), plus square
@@ -42,28 +42,28 @@ Ratio is raw bytes divided by output file size.
 
 | Configuration | Best ms | Median ms | MB/s | Output MB | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| -p 1 | 629.75 | 638.63 | 59.5 | 17.366 | 2.157 |
-| -p 2 | 352.17 | 355.38 | 106.4 | 17.366 | 2.157 |
-| -p 4 | 209.01 | 209.61 | 179.3 | 17.366 | 2.157 |
-| -p 6 | 163.10 | 163.81 | 229.7 | 17.366 | 2.157 |
-| -p 8 | 150.10 | 157.60 | 249.6 | 17.366 | 2.157 |
-| -p 10 | 141.18 | 143.47 | 265.4 | 17.366 | 2.157 |
-| -p 12 | 135.34 | 137.10 | 276.8 | 17.366 | 2.157 |
+| -p 1 | 634.17 | 636.72 | 59.1 | 17.366 | 2.157 |
+| -p 2 | 358.91 | 361.35 | 104.4 | 17.366 | 2.157 |
+| -p 4 | 213.88 | 215.76 | 175.2 | 17.366 | 2.157 |
+| -p 6 | 167.19 | 169.68 | 224.1 | 17.366 | 2.157 |
+| -p 8 | 153.93 | 154.29 | 243.4 | 17.366 | 2.157 |
+| -p 10 | 145.67 | 147.09 | 257.2 | 17.366 | 2.157 |
+| -p 12 | 139.66 | 145.98 | 268.3 | 17.366 | 2.157 |
 
 ### 2374x1334 RGBA, 12.668 MB raw
 
 | Configuration | Best ms | Median ms | MB/s | Output MB | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| -p 1 | 255.52 | 256.54 | 49.6 | 2.916 | 4.345 |
-| -p 2 | 142.75 | 143.65 | 88.7 | 2.916 | 4.345 |
-| -p 4 | 80.59 | 81.03 | 157.2 | 2.916 | 4.345 |
-| -p 6 | 58.72 | 59.39 | 215.7 | 2.916 | 4.345 |
-| -p 8 | 52.58 | 53.18 | 240.9 | 2.916 | 4.345 |
-| -p 10 | 47.81 | 48.12 | 265.0 | 2.916 | 4.345 |
-| -p 12 | 44.76 | 45.80 | 283.0 | 2.916 | 4.345 |
+| -p 1 | 256.17 | 261.40 | 49.4 | 2.916 | 4.345 |
+| -p 2 | 144.38 | 145.88 | 87.7 | 2.916 | 4.345 |
+| -p 4 | 81.43 | 82.00 | 155.6 | 2.916 | 4.345 |
+| -p 6 | 58.22 | 58.89 | 217.6 | 2.916 | 4.345 |
+| -p 8 | 53.19 | 53.72 | 238.1 | 2.916 | 4.345 |
+| -p 10 | 48.75 | 48.94 | 259.8 | 2.916 | 4.345 |
+| -p 12 | 45.22 | 47.07 | 280.1 | 2.916 | 4.345 |
 
 Scaling is sublinear because decoding, filter selection, and file I/O are partly
-sequential.  The 12-thread run is 4.7x faster than one thread on the large image
+sequential.  The 12-thread run is 4.5x faster than one thread on the large image
 and 5.7x on the medium image; most of the gain arrives by four to six threads.
 
 ## Compared with other encoders
@@ -82,39 +82,39 @@ three.
 
 | Encoder | Level | Time | Compressed MB | Ratio |
 | --- | ---: | ---: | ---: | ---: |
-| zlib | 6 | 1838.9 ms | 20.293 | 1.846 |
-| zlib-ng | 6 | 557.3 ms | 20.363 | 1.840 |
-| libdeflate | 6 | 471.4 ms | 19.899 | 1.883 |
-| pibp, `-p 1` | 6 | 609.2 ms | 20.665 | 1.813 |
-| pibp, `-p 12` | 6 | 133.4 ms | 20.665 | 1.813 |
-| zlib | 9 | 4426.9 ms | 19.816 | 1.891 |
-| zlib-ng | 9 | 1548.8 ms | 19.360 | 1.935 |
-| libdeflate | 9 | 872.0 ms | 19.823 | 1.890 |
-| pibp, `-p 12` | 9 | 229.0 ms | 19.623 | 1.909 |
+| zlib | 6 | 1843.1 ms | 20.293 | 1.846 |
+| zlib-ng | 6 | 561.3 ms | 20.363 | 1.840 |
+| libdeflate | 6 | 469.0 ms | 19.899 | 1.883 |
+| pibp, `-p 1` | 6 | 616.0 ms | 20.665 | 1.813 |
+| pibp, `-p 12` | 6 | 136.5 ms | 20.665 | 1.813 |
+| zlib | 9 | 4434.1 ms | 19.816 | 1.891 |
+| zlib-ng | 9 | 1552.3 ms | 19.360 | 1.935 |
+| libdeflate | 9 | 871.7 ms | 19.823 | 1.890 |
+| pibp, `-p 12` | 9 | 230.2 ms | 19.623 | 1.909 |
 
-At level 6 the parallel encoder is about 3.5x faster than libdeflate, 4.2x
-faster than zlib-ng, and 13.8x faster than zlib, with output 3.8% larger than
+At level 6 the parallel encoder is about 3.4x faster than libdeflate, 4.1x
+faster than zlib-ng, and 13.5x faster than zlib, with output 3.8% larger than
 libdeflate and 1.5% larger than zlib-ng.  At level 9 it is about 3.8x faster
-than libdeflate and 6.8x faster than zlib-ng; its output is within 1.4% of
+than libdeflate and 6.7x faster than zlib-ng; its output is 1.4% larger than
 zlib-ng's single-stream result and 1.0% smaller than libdeflate's.
 
 ### 2374x1334 RGBA, 12.668 MB raw
 
 | Encoder | Level | Time | Compressed MB | Ratio |
 | --- | ---: | ---: | ---: | ---: |
-| zlib | 6 | 757.6 ms | 3.329 | 3.806 |
-| zlib-ng | 6 | 277.3 ms | 3.269 | 3.876 |
-| libdeflate | 6 | 154.8 ms | 3.358 | 3.773 |
-| pibp, `-p 1` | 6 | 281.1 ms | 3.338 | 3.795 |
-| pibp, `-p 12` | 6 | 46.1 ms | 3.338 | 3.795 |
-| zlib | 9 | 6854.1 ms | 3.126 | 4.053 |
-| zlib-ng | 9 | 2031.4 ms | 3.114 | 4.068 |
-| libdeflate | 9 | 1206.3 ms | 3.135 | 4.041 |
-| pibp, `-p 12` | 9 | 194.7 ms | 3.201 | 3.957 |
+| zlib | 6 | 757.7 ms | 3.329 | 3.806 |
+| zlib-ng | 6 | 278.1 ms | 3.269 | 3.876 |
+| libdeflate | 6 | 154.6 ms | 3.358 | 3.773 |
+| pibp, `-p 1` | 6 | 282.6 ms | 3.338 | 3.795 |
+| pibp, `-p 12` | 6 | 45.9 ms | 3.338 | 3.795 |
+| zlib | 9 | 6850.5 ms | 3.126 | 4.053 |
+| zlib-ng | 9 | 2010.7 ms | 3.114 | 4.068 |
+| libdeflate | 9 | 1185.5 ms | 3.135 | 4.041 |
+| pibp, `-p 12` | 9 | 197.8 ms | 3.201 | 3.957 |
 
 On the RGBA screenshot the sequential PNG decode is a larger fraction of the
 end-to-end time.  At level 6 the parallel encoder is still about 3.4x faster
-than libdeflate, 6.0x faster than zlib-ng, and 16.4x faster than zlib; its
+than libdeflate, 6.1x faster than zlib-ng, and 16.5x faster than zlib; its
 output is slightly smaller than libdeflate and 2.1% larger than zlib-ng.
 
 ## Compared with PNG libraries
@@ -122,7 +122,7 @@ output is slightly smaller than libdeflate and 2.1% larger than zlib-ng.
 A separate cross-library harness measured 13 RGB/RGBA images (137.815 MB raw)
 covering photographs, screenshots, gradients, pixel art, and synthetic images:
 libpng 1.6.59, libspng 0.7.4, lodepng `95678a9`, stb_image/stb_image_write
-`2186693`, and Wuffs `38daabf` (v0.4) against pibp 0.8.0.  libpng, libspng,
+`2186693`, and Wuffs `38daabf` (v0.4) against pibp 0.8.1.  libpng, libspng,
 and lodepng were built against zlib-ng 2.3.3; lodepng used custom zlib-ng
 `compress2()`/`inflate()` hooks while keeping its own PNG filters.  stb and
 Wuffs use their built-in DEFLATE implementations and cannot be swapped to
@@ -143,32 +143,32 @@ one thread, so `-p 0` and `-p 1` differ slightly in output size.
 
 | Decoder | Generic ms | Generic MB/s | pibp input ms | pibp input MB/s | Peak RSS MiB |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| libpng | 347.9 | 396.2 | 309.1 | 445.9 | 38.4 |
-| libspng | 336.2 | 409.9 | 304.7 | 452.3 | 54.8 |
-| lodepng | 350.4 | 393.3 | 337.5 | 408.4 | 109.1 |
-| stb | 503.1 | 273.9 | 480.6 | 286.8 | 110.2 |
-| wuffs | 303.6 | 454.0 | 300.7 | 458.3 | 90.6 |
-| pibp, `-p 1` | 191.2 | 721.0 | 190.2 | 724.8 | 69.0 |
-| pibp, `-p 0` | 196.7 | 700.6 | 40.6 | 3398.0 | 90.5 |
+| libpng | 345.8 | 398.6 | 309.9 | 444.6 | 38.4 |
+| libspng | 334.6 | 411.8 | 307.0 | 448.8 | 54.6 |
+| lodepng | 348.0 | 396.0 | 334.8 | 411.6 | 109.1 |
+| stb | 500.5 | 275.3 | 477.3 | 288.7 | 109.6 |
+| wuffs | 301.9 | 456.5 | 298.5 | 461.7 | 90.8 |
+| pibp, `-p 1` | 191.2 | 720.7 | 191.1 | 721.1 | 57.3 |
+| pibp, `-p 0` | 197.2 | 698.7 | 40.4 | 3407.7 | 90.5 |
 
 On generic PNGs pibp decodes 1.6x to 1.8x faster than the fastest four other
 libraries even with one thread (2.6x faster than stb).  On its own multi-chunk
-files the parallel decoder reaches 3398 MB/s, 4.7x faster than its
+files the parallel decoder reaches 3408 MB/s, 4.7x faster than its
 single-thread path.
 
 ### Encode
 
 | Encoder | ms | MB/s | Output MB | Ratio | Peak RSS MiB |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| libpng | 2837.0 | 48.6 | 60.907 | 2.263 | 38.5 |
-| libspng | 3320.3 | 41.5 | 60.907 | 2.263 | 38.3 |
-| lodepng | 2317.7 | 59.5 | 60.820 | 2.266 | 109.7 |
-| stb | 4202.1 | 32.8 | 81.117 | 1.699 | 126.0 |
-| pibp, `-p 1` | 1866.4 | 73.8 | 60.218 | 2.289 | 76.6 |
-| pibp, `-p 0` | 277.5 | 496.6 | 60.684 | 2.271 | 84.6 |
+| libpng | 2816.1 | 48.9 | 60.907 | 2.263 | 38.4 |
+| libspng | 3292.6 | 41.9 | 60.907 | 2.263 | 38.3 |
+| lodepng | 2310.2 | 59.7 | 60.820 | 2.266 | 109.5 |
+| stb | 4170.3 | 33.0 | 81.117 | 1.699 | 125.9 |
+| pibp, `-p 1` | 1864.2 | 73.9 | 60.218 | 2.289 | 76.6 |
+| pibp, `-p 0` | 283.4 | 486.3 | 60.684 | 2.271 | 85.1 |
 
-Parallel encoding is 8.4x faster than the fastest other encoder (lodepng) and
-10.2x faster than libpng; even one thread is 1.24x faster than lodepng and 1.5x
+Parallel encoding is 8.2x faster than the fastest other encoder (lodepng) and
+9.9x faster than libpng; even one thread is 1.24x faster than lodepng and 1.5x
 faster than libpng.  pibp's output is 0.4% smaller than libpng/libspng at
 `-p 0` and 1.1% smaller at `-p 1`; stb's ratio is much worse because its
 encoder emits a larger stream on these images.
@@ -177,16 +177,16 @@ encoder emits a larger stream on these images.
 
 | Encoder | Generic ms | Generic MB/s | pibp input ms | pibp input MB/s | Peak RSS MiB |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| libpng | 3167.7 | 43.5 | 3136.5 | 43.9 | 38.5 |
-| libspng | 3636.9 | 37.9 | 3632.3 | 37.9 | 54.6 |
-| lodepng | 2643.1 | 52.1 | 2646.8 | 52.1 | 122.0 |
-| stb | 4639.6 | 29.7 | 4650.6 | 29.6 | 139.0 |
-| pibp, `-p 1` | 2044.6 | 67.4 | 2055.4 | 67.0 | 57.2 |
-| pibp, `-p 0` | 478.2 | 288.2 | 326.1 | 422.7 | 98.8 |
+| libpng | 3173.8 | 43.4 | 3136.2 | 43.9 | 38.7 |
+| libspng | 3630.1 | 38.0 | 3604.0 | 38.2 | 54.6 |
+| lodepng | 2662.5 | 51.8 | 2639.2 | 52.2 | 121.8 |
+| stb | 4646.3 | 29.7 | 4651.2 | 29.6 | 139.1 |
+| pibp, `-p 1` | 2071.6 | 66.5 | 2061.7 | 66.8 | 57.3 |
+| pibp, `-p 0` | 484.8 | 284.3 | 327.6 | 420.6 | 99.3 |
 
-End to end, parallel pibp is 5.5x faster than lodepng and 6.6x faster than
+End to end, parallel pibp is 5.5x faster than lodepng and 6.5x faster than
 libpng on generic inputs.  Reading a file pibp wrote cuts the 12-thread
-round-trip from 478 to 326 ms; the other libraries gain little because they
+round-trip from 485 to 328 ms; the other libraries gain little because they
 ignore `piBP`.
 
 ### APNG decode
@@ -195,8 +195,8 @@ The harness also decoded the 186 local APNG files with pibp and Wuffs (the
 other libraries do not expose animation decoding).  Wuffs decoded 185 files and
 pibp decoded 181; both reject the one invalid-`tRNS` file, and pibp also
 rejects four files over its 512 MiB raw frame budget.  On the 181 files both
-accept, pibp took 3.38 s total wall time against 57.64 s for Wuffs (17.1x
-faster), with 356 MiB peak RSS versus 86.6 MiB.  The work is not identical:
+accept, pibp took 3.35 s total wall time against 57.62 s for Wuffs (17.2x
+faster), with 356 MiB peak RSS versus 86.4 MiB.  The work is not identical:
 pibp decodes frame rectangles in parallel and keeps them separate, while Wuffs
 blends each frame onto the full canvas in one thread.
 
@@ -204,8 +204,8 @@ blends each frame onto the full canvas in one thread.
 
 Level 9 improves ratio but costs more time, and the penalty depends on the
 image.  On the large photograph it produces an output 5.0% smaller than level 6
-for 1.72x the 12-thread time (2.50x at one thread).  On the screenshot the gain
-is 4.1% for 4.22x the 12-thread time (6.43x at one thread).  Level 6 remains
+for 1.69x the 12-thread time (2.44x at one thread).  On the screenshot the gain
+is 4.1% for 4.31x the 12-thread time (6.42x at one thread).  Level 6 remains
 the default; level 9 is useful only when ratio matters more than encoding time.
 
 ## Auto filter search
@@ -226,8 +226,8 @@ The default `--filter auto` improved output size over always using Sub:
 
 The selected strategies were None on 208 files, MinSum on 184, Paeth on 87,
 Up on 62, Sub on 42, and Average on 10.  The search matched the best of the six
-fixed/heuristic strategies on 383 of the 593 files.  The auto path was 1.3 ms
-slower than `--filter sub` per file at the median (2.1 ms mean, 13.1 ms worst).
+fixed/heuristic strategies on 383 of the 593 files.  The auto path was 0.8 ms
+slower than `--filter sub` per file at the median (1.4 ms mean, 15.0 ms worst).
 Images below 64 KiB of filtered data skip the search and use Sub.
 Detailed strategy counts, selection accuracy, opt-in strategies, and allocator
 measurements are in [`benchmarks-dev.md`](benchmarks-dev.md).

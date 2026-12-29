@@ -7,6 +7,7 @@
 
 #include <zlib.h>
 
+#include "allocator.hpp"
 // zlib's 64-bit compatibility header can macro-rename adler32_combine, which
 // would also rewrite the generic operation_kind enumerator below.
 #ifdef adler32_combine
@@ -17,9 +18,40 @@ namespace pibp::deflate::providers
 {
 namespace
 {
+voidpf
+zlib_alloc_cb(voidpf opaque, uInt items, uInt size)
+{
+    if (items != 0 && static_cast<size_t>(size)
+            > static_cast<size_t>(-1) / static_cast<size_t>(items)) {
+        return nullptr;
+    }
+    if (opaque == nullptr) {
+        return nullptr;
+    }
+    const auto* callbacks =
+        static_cast<const AllocatorCallbacks*>(opaque);
+    return try_alloc_with(*callbacks,
+                          static_cast<size_t>(items) * size,
+                          alignof(std::max_align_t));
+}
+
+void
+zlib_free_cb(voidpf opaque, voidpf address)
+{
+    (void)opaque;
+    free_bytes(address);
+}
+
+AllocatorCallbacks
+capture_allocator() noexcept
+{
+    return current_allocator();
+}
+
 struct ZlibCompressState
 {
     z_stream stream{};
+    AllocatorCallbacks allocator{};
     bool initialized{ false };
     flush_mode pending_flush{ flush_mode::none };
     bool call_pending{ false };
@@ -30,6 +62,7 @@ struct ZlibCompressState
 struct ZlibDecompressState
 {
     z_stream stream{};
+    AllocatorCallbacks allocator{};
     format stream_format{ format::none };
     bool initialized{ false };
     bool completed{ false };
@@ -55,14 +88,18 @@ zlib_compress_create(void** state, int level)
     if (level < 0 || level > 9) {
         return result::unsupported;
     }
-    auto* value = new (std::nothrow) ZlibCompressState();
+    auto* value = allocate_object_nothrow<ZlibCompressState>();
     if (value == nullptr) {
         return result::out_of_memory;
     }
+    value->allocator = capture_allocator();
+    value->stream.zalloc = zlib_alloc_cb;
+    value->stream.zfree = zlib_free_cb;
+    value->stream.opaque = &value->allocator;
     const int rc = ::deflateInit2(&value->stream, level, Z_DEFLATED, -15, 8,
                                 Z_DEFAULT_STRATEGY);
     if (rc != Z_OK) {
-        delete value;
+        destroy_object(value);
         return map_alloc_result(rc);
     }
     value->initialized = true;
@@ -78,7 +115,7 @@ zlib_compress_destroy(void* state)
         if (value->initialized) {
             ::deflateEnd(&value->stream);
         }
-        delete value;
+        destroy_object(value);
     }
 }
 
@@ -390,14 +427,18 @@ zlib_decompress_create(void** state, format stream_format)
     if (stream_format != format::raw && stream_format != format::zlib) {
         return result::unsupported;
     }
-    auto* value = new (std::nothrow) ZlibDecompressState();
+    auto* value = allocate_object_nothrow<ZlibDecompressState>();
     if (value == nullptr) {
         return result::out_of_memory;
     }
+    value->allocator = capture_allocator();
+    value->stream.zalloc = zlib_alloc_cb;
+    value->stream.zfree = zlib_free_cb;
+    value->stream.opaque = &value->allocator;
     const int window_bits = stream_format == format::zlib ? 15 : -15;
     const int rc = ::inflateInit2(&value->stream, window_bits);
     if (rc != Z_OK) {
-        delete value;
+        destroy_object(value);
         return map_alloc_result(rc);
     }
     value->stream_format = stream_format;
@@ -414,7 +455,7 @@ zlib_decompress_destroy(void* state)
         if (value->initialized) {
             ::inflateEnd(&value->stream);
         }
-        delete value;
+        destroy_object(value);
     }
 }
 

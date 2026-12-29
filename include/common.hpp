@@ -12,9 +12,32 @@
 #include <utility>
 #include <vector>
 
+#include "allocator.hpp"
+
 namespace pibp
 {
 namespace fs = std::filesystem;
+
+// Public API paths are UTF-8 byte strings.  Use the explicit UTF-8 path
+// conversion so Windows builds handle non-ASCII names instead of applying
+// the ANSI code page.
+inline fs::path
+path_from_utf8(const char* text)
+{
+    return fs::u8path(text);
+}
+
+inline fs::path
+path_from_utf8(const std::string& text)
+{
+    return fs::u8path(text);
+}
+
+inline fs::path
+path_from_utf8(const String& text)
+{
+    return fs::u8path(text.begin(), text.end());
+}
 
 // Byte buffer for decoded rasters and inflate targets.  Unlike std::vector,
 // resizing does not zero-initialise new storage; every caller must fill the
@@ -26,7 +49,7 @@ public:
     RawBuffer() noexcept = default;
     ~RawBuffer()
     {
-        delete[] data_;
+        pibp::free_bytes(data_);
     }
     RawBuffer(RawBuffer&& other) noexcept
         : data_(other.data_), size_(other.size_), capacity_(other.capacity_)
@@ -38,7 +61,7 @@ public:
     RawBuffer& operator=(RawBuffer&& other) noexcept
     {
         if (this != &other) {
-            delete[] data_;
+            pibp::free_bytes(data_);
             data_ = other.data_;
             size_ = other.size_;
             capacity_ = other.capacity_;
@@ -96,14 +119,15 @@ public:
             return;
         }
         if (size_ == 0) {
-            delete[] data_;
+            pibp::free_bytes(data_);
             data_ = nullptr;
             capacity_ = 0;
             return;
         }
-        uint8_t* fresh = new uint8_t[size_];
+        uint8_t* fresh = static_cast<uint8_t*>(
+            pibp::alloc_bytes(size_, alignof(uint8_t)));
         std::memcpy(fresh, data_, size_);
-        delete[] data_;
+        pibp::free_bytes(data_);
         data_ = fresh;
         capacity_ = size_;
     }
@@ -111,13 +135,13 @@ public:
 private:
     void reallocate(size_t capacity)
     {
-        uint8_t* fresh = new uint8_t[capacity];
-        if (size_ != 0) {
-            std::memcpy(fresh, data_, std::min(size_, capacity));
-        }
-        delete[] data_;
+        uint8_t* fresh = static_cast<uint8_t*>(
+            pibp::realloc_bytes(data_, capacity, alignof(uint8_t)));
         data_ = fresh;
         capacity_ = capacity;
+        if (size_ > capacity_) {
+            size_ = capacity_;
+        }
     }
 
     uint8_t* data_{ nullptr };

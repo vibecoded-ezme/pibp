@@ -2,6 +2,7 @@
 #include "internal_error.hpp"
 
 #include <atomic>
+#include <mutex>
 #include <new>
 #include <stdexcept>
 
@@ -286,6 +287,28 @@ select_adler32_combine_ops()
         "Adler-32 combine operation is not available");
     return static_cast<const deflate::adler32_combine_ops*>(operation->ops);
 }
+
+template <typename Ops, typename Select>
+const Ops*
+cached_checksum_ops(std::atomic<const Ops*>& cached,
+                    std::atomic<uint64_t>& cached_version,
+                    Select select)
+{
+    // Keep the version/pointer cache update atomic as a pair so concurrent
+    // registry changes cannot pair a stale operations pointer with a new
+    // version number.
+    static std::mutex cache_mutex;
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    const uint64_t version = deflate::registry_version();
+    const Ops* ops = cached.load(std::memory_order_relaxed);
+    if (ops == nullptr
+        || cached_version.load(std::memory_order_relaxed) != version) {
+        ops = select();
+        cached.store(ops, std::memory_order_release);
+        cached_version.store(version, std::memory_order_release);
+    }
+    return ops;
+}
 }  // namespace
 
 uint32_t
@@ -293,15 +316,8 @@ checksum_crc32(uint32_t crc, const void* data, size_t size)
 {
     static std::atomic<const deflate::crc32_ops*> cached{ nullptr };
     static std::atomic<uint64_t> cached_version{ 0 };
-    const uint64_t version = deflate::registry_version();
     const deflate::crc32_ops* ops =
-        cached.load(std::memory_order_acquire);
-    if (ops == nullptr
-        || cached_version.load(std::memory_order_acquire) != version) {
-        ops = select_crc32_ops();
-        cached.store(ops, std::memory_order_release);
-        cached_version.store(version, std::memory_order_release);
-    }
+        cached_checksum_ops(cached, cached_version, select_crc32_ops);
     return ops->update(crc, data, size);
 }
 
@@ -310,15 +326,8 @@ checksum_adler32(uint32_t adler, const void* data, size_t size)
 {
     static std::atomic<const deflate::adler32_ops*> cached{ nullptr };
     static std::atomic<uint64_t> cached_version{ 0 };
-    const uint64_t version = deflate::registry_version();
     const deflate::adler32_ops* ops =
-        cached.load(std::memory_order_acquire);
-    if (ops == nullptr
-        || cached_version.load(std::memory_order_acquire) != version) {
-        ops = select_adler32_ops();
-        cached.store(ops, std::memory_order_release);
-        cached_version.store(version, std::memory_order_release);
-    }
+        cached_checksum_ops(cached, cached_version, select_adler32_ops);
     return ops->update(adler, data, size);
 }
 
@@ -329,15 +338,8 @@ checksum_adler32_combine(uint32_t first,
 {
     static std::atomic<const deflate::adler32_combine_ops*> cached{ nullptr };
     static std::atomic<uint64_t> cached_version{ 0 };
-    const uint64_t version = deflate::registry_version();
-    const deflate::adler32_combine_ops* ops =
-        cached.load(std::memory_order_acquire);
-    if (ops == nullptr
-        || cached_version.load(std::memory_order_acquire) != version) {
-        ops = select_adler32_combine_ops();
-        cached.store(ops, std::memory_order_release);
-        cached_version.store(version, std::memory_order_release);
-    }
+    const deflate::adler32_combine_ops* ops = cached_checksum_ops(
+        cached, cached_version, select_adler32_combine_ops);
     uint32_t combined = 0;
     if (ops->combine(first, second, second_length, &combined) != result::ok) {
         pibp::raise(PIBP_ERROR, "Adler-32 combine failed");

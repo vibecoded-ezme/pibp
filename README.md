@@ -31,6 +31,9 @@ in parallel.
   colors.
 - Oxipng-compatible filter numbering, `all`, `fast`, `good`, and extras.
 - Bounded memory for untrusted input; atomic output replacement.
+- Public C API with size/version-aware structures, runtime API version getter,
+  optional per-context custom allocators, and genuine incremental `_stream`
+  callback I/O in addition to legacy buffered callbacks.
 
 Color reduction is limited to exact palette conversion: 8-bit truecolor images
 with at most 256 distinct RGBA colors become indexed PNGs using the smallest

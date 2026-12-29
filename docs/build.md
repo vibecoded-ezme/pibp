@@ -229,7 +229,8 @@ CMake options:
 | `PIBP_BACKEND_ONLY` | OFF | Build only the private DEFLATE backend layer and its tests |
 | `PIBP_TEST_HOOKS` | OFF | Private test-only worker failure injection; not a public API |
 
-`PIBP_MIMALLOC` cannot be combined with `PIBP_SANITIZE`.  With GCC or Clang the
+`PIBP_MIMALLOC` cannot be combined with `PIBP_SANITIZE`; `PIBP_STATIC`
+cannot be combined with `PIBP_SANITIZE` either.  With GCC or Clang the
 build uses `-Wall -Wextra -Wpedantic`, stack protector, format-security checks,
 `_GLIBCXX_ASSERTIONS`, and RELRO/NOW on Unix-like targets.
 `PIBP_FORCE_SCALAR` (or `make FORCE_SCALAR=1`) compiles out the x86-64
@@ -256,7 +257,7 @@ Make variables:
 | `CLANG` | `clang` | clang executable for clang-musl builds |
 | `CLANGXX` | `clang++` | clang++ executable for clang-musl builds |
 | `MUSL_CROSS` | empty | musl C++ cross toolchain root (clang) |
-| `MUSL_TRIPLE` | `x86_64-linux-musl` | musl target triple (clang) |
+| `MUSL_TRIPLE` | host-derived | musl target triple (Zig and clang builds) |
 | `STATIC` | 0 | Fully static executable |
 | `SHARED` | 1 | Build shared `libpibp` (`PIBP_BUILD_SHARED`) |
 | `NATIVE` | 0 | `-march=native` |
@@ -285,7 +286,10 @@ make musl
 make install-musl PREFIX=$HOME/.local
 ```
 
-Set `ZIG=/path/to/zig` if Zig is not in `PATH`.  The equivalent CMake command:
+Set `ZIG=/path/to/zig` if Zig is not in `PATH`.  The default musl target
+triple follows the host architecture (`x86_64-linux-musl` or
+`aarch64-linux-musl`); override it with `MUSL_TRIPLE=<triple>` when crossing.
+The equivalent CMake command:
 
 ```bash
 cmake -S . -B build-musl -DCMAKE_TOOLCHAIN_FILE=cmake/musl-zig.cmake \
@@ -442,11 +446,11 @@ handles streaming.  When a zlib-compatible provider is also enabled it
 supplies Adler-32 combine.
 Parallel `piBP` decompression is provided by the bundled `include/pidb.h`
 engine.  On the 593-file sample (4.30 GB raw; all 593 files encoded; measured
-with pibp 0.8.0), the parallel default encoded in 13.8 s wall time and produced
+with pibp 0.8.1), the parallel default encoded in 13.9 s wall time and produced
 751.333 MB.  Forcing a single stream with `--cutoff 131072` took 37.6 s wall
 time with 30% less CPU and produced 745.494 MB, 0.78% smaller.  Across 181
-valid APNG files (13.19 GB raw with frames), encoding took 18.2 s and produced
-1151.521 MB at 725.3 MB/s wall.  Details and per-size results are in
+valid APNG files (13.19 GB raw with frames), encoding took 18.3 s and produced
+1151.521 MB at 722.6 MB/s wall.  Details and per-size results are in
 [developer benchmarks](benchmarks-dev.md#compression-backends).
 
 ## Backend selection and lifecycle
@@ -562,8 +566,11 @@ The integration suite covers standard PNG, palette and low-bit-depth images,
 lossless truecolor-to-palette conversion, interlacing, APNG, `piBP` round trips,
 malformed inputs, resource limits, and every filter strategy.  `make test-api`
 builds and runs the C and C++ public-API tests in `tests/api_*.c` and
-`tests/api_version_cpp.cpp`, including error handling, I/O callbacks, metadata,
-`piBP` output, and API correctness checks.  Benchmark helpers:
+`tests/api_version_cpp.cpp`, including error handling, legacy and streaming
+I/O callbacks, versioned frame metadata, custom allocator ownership/failure
+coverage, metadata, `piBP` output, and API correctness checks.  The private
+backend tests build on demand with
+`cmake --build build --target pibp_deflate_backend_test`.  Benchmark helpers:
 
 ```bash
 python3 bench/sweep.py --pibp build/pibp --mode threads image.png

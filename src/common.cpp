@@ -63,7 +63,7 @@ write_all(FILE* file, const void* data, size_t size)
         const size_t written = std::fwrite(bytes, 1, size, file);
         if (written == 0) {
             if (errno != 0) {
-                raise(PIBP_IO_ERROR, std::string("write failed: ")
+                raise(PIBP_IO_ERROR, pibp::String("write failed: ")
                                          + std::strerror(errno));
             }
             raise(PIBP_IO_ERROR, "write failed");

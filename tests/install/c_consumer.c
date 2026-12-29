@@ -71,8 +71,15 @@ read_ex(pibp_structp pibp, void *buffer, size_t length,
 int
 main(void)
 {
+    if (pibp_get_api_version() != (uint32_t)PIBP_API_VERSION) {
+        return 1;
+    }
     pibp_structp write = pibp_create_write_struct();
     if (write == NULL) {
+        return 1;
+    }
+    if (pibp_set_allocator(write, NULL) != PIBP_OK) {
+        pibp_destroy_write_struct(&write);
         return 1;
     }
     pibp_infop winfo = pibp_create_info_struct(write);
@@ -84,10 +91,17 @@ main(void)
     failed |= pibp_set_filter(write, PIBP_FILTER_NONE) != PIBP_OK;
     struct WriteSink sink;
     memset(&sink, 0, sizeof(sink));
-    failed |= pibp_set_write_callback_ex(write, write_ex, &sink) != PIBP_OK;
+    failed |= pibp_set_write_callback_stream(write, write_ex, &sink)
+        != PIBP_OK;
     failed |= pibp_set_pibp_output(write, 0) != PIBP_OK;
     failed |= pibp_get_error(write) != PIBP_OK;
     failed |= pibp_set_ihdr(winfo, 2, 2, 8, 2, 0, 0, 0) != PIBP_OK;
+    pibp_frame_info_v2 frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.struct_size = sizeof(frame);
+    frame.version = PIBP_FRAME_INFO_VERSION;
+    failed |= pibp_get_frame_info_ex(winfo, 0, &frame, sizeof(frame))
+        != PIBP_INVALID_ARGUMENT;
     failed |= pibp_set_image_data(winfo, PIXELS, sizeof(PIXELS)) != PIBP_OK;
     failed |= pibp_write_info(write, winfo) != PIBP_OK;
     failed |= pibp_write_image(write, winfo) != PIBP_OK;
@@ -111,7 +125,8 @@ main(void)
     source.data = sink.data;
     source.size = sink.size;
     source.pos = 0;
-    failed |= pibp_set_read_callback_ex(read, read_ex, &source) != PIBP_OK;
+    failed |= pibp_set_read_callback_stream(read, read_ex, &source)
+        != PIBP_OK;
     failed |= pibp_read_info(read, rinfo) != PIBP_OK;
     failed |= pibp_read_image(read, rinfo) != PIBP_OK;
     failed |= pibp_read_end(read) != PIBP_OK;
@@ -126,7 +141,8 @@ main(void)
         pibp_destroy_read_struct(&read);
         return 1;
     }
-    if (strcmp(PIBP_VERSION_STRING, pibp_get_version_string()) != 0) {
+    if (strcmp(PIBP_VERSION_STRING, pibp_get_version_string()) != 0
+        || pibp_get_api_version() != (uint32_t)PIBP_API_VERSION) {
         pibp_destroy_read_struct(&read);
         return 1;
     }

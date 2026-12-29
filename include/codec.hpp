@@ -1,5 +1,7 @@
 #pragma once
 
+#include "allocator.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -23,7 +25,7 @@ public:
     RawCompressor& operator=(const RawCompressor&) = delete;
 
     // Append a complete raw DEFLATE stream for `data` to `output`.
-    void compress(const uint8_t* data, size_t size, std::vector<uint8_t>& output);
+    void compress(const uint8_t* data, size_t size, pibp::Vector<uint8_t>& output);
 
 private:
     RawCompressorState* state_{ nullptr };

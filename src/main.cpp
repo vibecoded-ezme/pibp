@@ -5,11 +5,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include "pibp.h"
 #include "pibp_version.h"
@@ -158,7 +162,8 @@ run_cli_conversion(const CliOptions& options)
         check_read(pibp_set_chunk_list(read.pibp, pointers.data(),
                                        pointers.size()));
     }
-    check_read(pibp_init_io(read.pibp, options.input.string().c_str()));
+    const std::string inputPath = options.input.u8string();
+    check_read(pibp_init_io(read.pibp, inputPath.c_str()));
     check_read(pibp_read_info(read.pibp, read.info));
     check_read(pibp_read_image(read.pibp, read.info));
     if (options.encode.verbose) {
@@ -207,7 +212,7 @@ run_cli_conversion(const CliOptions& options)
                                    options.encode.interlace ? 1 : 0));
     check_write(pibp_set_palette_reduction(write.pibp,
                                            options.palette ? 1 : 0));
-    const std::string outputPath = options.output.string();
+    const std::string outputPath = options.output.u8string();
     check_write(pibp_init_io(write.pibp, outputPath.c_str()));
     check_write(pibp_transfer_image(write.pibp, write.info,
                                     read.pibp, read.info));
@@ -682,7 +687,7 @@ parse_options(int argc, char** argv, CliOptions& options)
                 std::fprintf(stderr, "pibp: -o needs a path\n");
                 return false;
             }
-            options.output = argv[index];
+            options.output = fs::u8path(argv[index]);
             continue;
         }
         if (!endOfOptions && (arg == "-f" || arg == "--force")) {
@@ -751,13 +756,13 @@ parse_options(int argc, char** argv, CliOptions& options)
         std::fprintf(stderr, "pibp: missing input file\n");
         return false;
     }
-    options.input = positional[0];
+    options.input = fs::u8path(positional[0]);
     if (positional.size() == 2) {
         if (!options.output.empty()) {
             std::fprintf(stderr, "pibp: output given twice\n");
             return false;
         }
-        options.output = positional[1];
+        options.output = fs::u8path(positional[1]);
     } else if (positional.size() > 2) {
         std::fprintf(stderr, "pibp: too many positional arguments\n");
         return false;
@@ -771,8 +776,30 @@ parse_options(int argc, char** argv, CliOptions& options)
 
 }  // namespace
 
+#ifdef _WIN32
+std::string
+wide_to_utf8(const wchar_t* text)
+{
+    const int length = static_cast<int>(std::wcslen(text));
+    if (length == 0) {
+        return std::string();
+    }
+    const int needed = WideCharToMultiByte(
+        CP_UTF8, 0, text, length, nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) {
+        throw std::runtime_error("cannot decode command line");
+    }
+    std::string result(static_cast<size_t>(needed), '\0');
+    if (WideCharToMultiByte(CP_UTF8, 0, text, length, &result[0], needed,
+                            nullptr, nullptr) != needed) {
+        throw std::runtime_error("cannot decode command line");
+    }
+    return result;
+}
+#endif
+
 int
-main(int argc, char** argv)
+run_main(int argc, char** argv)
 {
     CliOptions options;
     if (!parse_options(argc, argv, options)) {
@@ -806,16 +833,16 @@ main(int argc, char** argv)
             outputStatus.type() != fs::file_type::not_found;
         if (fs::is_symlink(outputStatus)) {
             throw std::runtime_error("refusing to write to a symlink: "
-                                     + options.output.string());
+                                     + options.output.u8string());
         }
         if (outputExists) {
             if (!options.force) {
                 throw std::runtime_error("output exists (use -f to overwrite): "
-                                         + options.output.string());
+                                         + options.output.u8string());
             }
             if (!fs::is_regular_file(outputStatus)) {
                 throw std::runtime_error("refusing to replace a non-regular file: "
-                                         + options.output.string());
+                                         + options.output.u8string());
             }
             std::error_code equivalentError;
             if (fs::equivalent(options.input, options.output,
@@ -860,3 +887,32 @@ main(int argc, char** argv)
     }
     return 0;
 }
+
+#ifdef _WIN32
+int
+wmain(int argc, wchar_t** argv)
+{
+    std::vector<std::string> storage;
+    std::vector<char*> converted;
+    try {
+        storage.reserve(static_cast<size_t>(argc));
+        converted.reserve(static_cast<size_t>(argc));
+        for (int i = 0; i < argc; ++i) {
+            storage.push_back(wide_to_utf8(argv[i]));
+        }
+        for (std::string& arg : storage) {
+            converted.push_back(&arg[0]);
+        }
+    } catch (const std::exception& exception) {
+        std::fprintf(stderr, "pibp: %s\n", exception.what());
+        return 2;
+    }
+    return run_main(argc, converted.data());
+}
+#else
+int
+main(int argc, char** argv)
+{
+    return run_main(argc, argv);
+}
+#endif

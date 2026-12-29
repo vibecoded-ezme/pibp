@@ -5,6 +5,7 @@
 
 #include <libdeflate.h>
 
+#include "allocator.hpp"
 namespace pibp::deflate::providers
 {
 namespace
@@ -20,6 +21,28 @@ struct LibdeflateDecompressorState
     format stream_format{ format::none };
 };
 
+void*
+libdeflate_malloc_cb(size_t size)
+{
+    return try_alloc_bytes(size, alignof(std::max_align_t));
+}
+
+void
+libdeflate_free_cb(void* pointer)
+{
+    free_bytes(pointer);
+}
+
+libdeflate_options
+make_allocator_options() noexcept
+{
+    libdeflate_options options{};
+    options.sizeof_options = sizeof(options);
+    options.malloc_func = libdeflate_malloc_cb;
+    options.free_func = libdeflate_free_cb;
+    return options;
+}
+
 result
 libdeflate_compress_create(void** state, int level)
 {
@@ -30,13 +53,14 @@ libdeflate_compress_create(void** state, int level)
     if (level < 0 || level > 12) {
         return result::unsupported;
     }
-    auto* value = new (std::nothrow) LibdeflateCompressorState();
+    auto* value = allocate_object_nothrow<LibdeflateCompressorState>();
     if (value == nullptr) {
         return result::out_of_memory;
     }
-    value->handle = libdeflate_alloc_compressor(level);
+    libdeflate_options options = make_allocator_options();
+    value->handle = libdeflate_alloc_compressor_ex(level, &options);
     if (value->handle == nullptr) {
-        delete value;
+        destroy_object(value);
         return result::out_of_memory;
     }
     *state = value;
@@ -51,7 +75,7 @@ libdeflate_compress_destroy(void* state)
         if (value->handle != nullptr) {
             libdeflate_free_compressor(value->handle);
         }
-        delete value;
+        destroy_object(value);
     }
 }
 
@@ -119,13 +143,14 @@ libdeflate_decompress_create(void** state, format stream_format)
     if (stream_format != format::raw && stream_format != format::zlib) {
         return result::unsupported;
     }
-    auto* value = new (std::nothrow) LibdeflateDecompressorState();
+    auto* value = allocate_object_nothrow<LibdeflateDecompressorState>();
     if (value == nullptr) {
         return result::out_of_memory;
     }
-    value->handle = libdeflate_alloc_decompressor();
+    libdeflate_options options = make_allocator_options();
+    value->handle = libdeflate_alloc_decompressor_ex(&options);
     if (value->handle == nullptr) {
-        delete value;
+        destroy_object(value);
         return result::out_of_memory;
     }
     value->stream_format = stream_format;
@@ -141,7 +166,7 @@ libdeflate_decompress_destroy(void* state)
         if (value->handle != nullptr) {
             libdeflate_free_decompressor(value->handle);
         }
-        delete value;
+        destroy_object(value);
     }
 }
 
@@ -227,7 +252,9 @@ libdeflate_init_once()
     const uint8_t sample = 0;
     (void)libdeflate_adler32(1, &sample, 1);
     (void)libdeflate_crc32(0, &sample, 1);
-    libdeflate_compressor* compressor = libdeflate_alloc_compressor(6);
+    libdeflate_options options = make_allocator_options();
+    libdeflate_compressor* compressor =
+        libdeflate_alloc_compressor_ex(6, &options);
     if (compressor == nullptr) {
         return result::out_of_memory;
     }
@@ -238,7 +265,8 @@ libdeflate_init_once()
     if (compressed_size == 0) {
         return result::backend_error;
     }
-    libdeflate_decompressor* decompressor = libdeflate_alloc_decompressor();
+    libdeflate_decompressor* decompressor =
+        libdeflate_alloc_decompressor_ex(&options);
     if (decompressor == nullptr) {
         return result::out_of_memory;
     }

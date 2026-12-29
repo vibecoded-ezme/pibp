@@ -1,4 +1,11 @@
 #!/bin/sh
 # Let CMake use Zig as a musl-targeted C++ compiler.
 : "${ZIG:=zig}"
-exec "$ZIG" c++ -target x86_64-linux-musl "$@"
+if [ -z "${MUSL_TRIPLE:-}" ]; then
+    case "$(uname -m 2>/dev/null)" in
+        aarch64|arm64) MUSL_TRIPLE=aarch64-linux-musl ;;
+        x86_64|amd64) MUSL_TRIPLE=x86_64-linux-musl ;;
+        *) MUSL_TRIPLE="$(uname -m 2>/dev/null || echo x86_64)-linux-musl" ;;
+    esac
+fi
+exec "$ZIG" c++ -target "$MUSL_TRIPLE" "$@"

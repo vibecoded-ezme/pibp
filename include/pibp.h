@@ -53,9 +53,12 @@ extern "C" {
  * 512 MiB raw for default image plus frames; 512 MiB compressed APNG frame
  * data total; and a 96 MiB combined buffered-decode budget.
  *
- * Allocation uses the library's libc/C++ allocation paths.  There is no
- * public custom allocator interface; build-time mimalloc support is a
- * process-wide build option, not a per-context allocator control.
+ * By default allocation uses the library's libc/C++ allocation paths.
+ * Optional per-context custom allocation callbacks may be installed with
+ * pibp_set_allocator() before the context's first allocation; build-time
+ * mimalloc support remains a process-wide build option.  A few internal
+ * provider/thread-runtime allocations may still use the system allocator as
+ * documented in docs/api.md.
  *
  * Naming note: like some other PNG libraries these entry points are staged,
  * but pibp_read_info() performs the complete decode (not just header parsing)
@@ -67,6 +70,50 @@ typedef struct pibp_info_struct pibp_info_struct;
 
 typedef pibp_struct *pibp_structp;
 typedef pibp_info_struct *pibp_infop;
+
+/*
+ * Optional per-context custom allocator callbacks.
+ *
+ * pibp_allocator is a versioned input structure.  Before calling
+ * pibp_set_allocator(), the caller must initialize:
+ *   struct_size = sizeof(pibp_allocator)
+ *   version     = PIBP_ALLOCATOR_VERSION
+ *   user_data   = opaque pointer passed back to every callback
+ *   malloc_fn   = allocation callback (may be NULL only when allocator is NULL)
+ *   realloc_fn  = resize callback
+ *   free_fn     = deallocation callback
+ *
+ * All three callbacks are mandatory.  They must behave like malloc,
+ * realloc and free and return memory with normal malloc alignment (suitable
+ * for any C/C++ object type).
+ * The library never requests a zero-sized allocation; callbacks need not
+ * handle size 0 (though size-0 handling like malloc is recommended).
+ * The allocator structure is copied into the context; the caller may release
+ * it after pibp_set_allocator() returns.  user_data must remain valid until
+ * the context and all images transferred from it have been destroyed and all
+ * allocations made through the callbacks have been freed.
+ *
+ * pibp_set_allocator() must succeed before any allocation associated with
+ * the context begins (before creating info handles, configuring file paths,
+ * chunk/filter lists, or starting an operation).  Calling it after any such
+ * allocation returns PIBP_INVALID_ARGUMENT and leaves the previous
+ * allocator unchanged.  Passing NULL restores the default system allocator
+ * if allocation has not started.
+ */
+#define PIBP_ALLOCATOR_VERSION 1u
+
+typedef void *(*pibp_malloc_fn)(void *user_data, size_t size);
+typedef void *(*pibp_realloc_fn)(void *user_data, void *ptr, size_t size);
+typedef void (*pibp_free_fn)(void *user_data, void *ptr);
+
+typedef struct pibp_allocator {
+    size_t struct_size;
+    uint32_t version;
+    void *user_data;
+    pibp_malloc_fn malloc_fn;
+    pibp_realloc_fn realloc_fn;
+    pibp_free_fn free_fn;
+} pibp_allocator;
 
 /*
  * Custom I/O callbacks.  The read callback fills up to length bytes in
@@ -156,6 +203,59 @@ typedef size_t (*pibp_write_fn_ex)(
     char *message,
     size_t message_capacity);
 
+/*
+ * Genuine streaming callbacks.  Unlike legacy/_ex callbacks, which buffer a
+ * complete input or output image, these callbacks are invoked incrementally
+ * while the decoder or encoder progresses.  They use the same io_ptr,
+ * error/message buffer, and validation conventions as the _ex callbacks but
+ * are registered independently with the _stream setters below.  User
+ * callbacks are invoked synchronously and serially on the calling thread of
+ * pibp_read_info() / pibp_write_image(); internal worker threads never call
+ * them.
+ *
+ * Read callback contract:
+ *   - Fill up to capacity bytes into buffer and return the number actually
+ *     read (0..capacity).  A return of 0 with *error == PIBP_OK is EOF.
+ *   - Returning fewer than capacity bytes is valid and means no more data is
+ *     currently available; the library will call again as needed.
+ *   - Returning more than capacity bytes is an invalid transfer and fails
+ *     with PIBP_IO_ERROR unless a valid non-OK *error code is set.
+ *   - To report an I/O error, set *error to a non-OK pibp_error (typically
+ *     PIBP_IO_ERROR) and optionally write a NUL-terminated message.  EOF is
+ *     distinct from an error: EOF is return 0 with *error == PIBP_OK.
+ *
+ * Write callback contract:
+ *   - Consume up to length bytes from buffer and return the number actually
+ *     written (0..length).  Partial writes are valid; the library retries
+ *     until the complete request is written or an error occurs.
+ *   - Returning 0 with *error == PIBP_OK for a non-empty request is invalid
+ *     progress and fails with PIBP_IO_ERROR; it never loops forever.
+ *   - Returning more than length bytes is invalid and fails with PIBP_IO_ERROR.
+ *   - To report an I/O error, set *error to a non-OK pibp_error and optionally
+ *     write a NUL-terminated message.
+ *
+ * For both callbacks: on entry *error is PIBP_OK and message is a writable,
+ * zero-initialized buffer of message_capacity bytes (at least one byte); the
+ * library forces message[message_capacity - 1] = '\0' after the callback and
+ * copies nonempty diagnostic text into context-owned error storage using the
+ * same precedence rules as the _ex callbacks.  The library never retains a
+ * pointer into message or into the callback's io_ptr.
+ */
+typedef size_t (*pibp_stream_read_fn)(
+    pibp_structp pibp,
+    void *buffer,
+    size_t capacity,
+    pibp_error *error,
+    char *message,
+    size_t message_capacity);
+typedef size_t (*pibp_stream_write_fn)(
+    pibp_structp pibp,
+    const void *buffer,
+    size_t length,
+    pibp_error *error,
+    char *message,
+    size_t message_capacity);
+
 typedef enum pibp_chunk_mode {
     PIBP_CHUNK_DEFAULT = 0,
     PIBP_CHUNK_STRIP_SAFE = 1,
@@ -189,9 +289,13 @@ typedef enum pibp_filter {
 } pibp_filter;
 
 /*
- * Metadata for one APNG frame.  The layout is part of the public ABI:
- * existing fields must not be reordered or removed, and new fields may only
- * be appended with an API version change.
+ * Metadata for one APNG frame (legacy, unversioned layout).  The layout is
+ * part of the public ABI: existing fields must not be reordered or removed.
+ * pibp_get_frame_info() continues to populate only this legacy layout and
+ * remains safe for applications compiled against older headers.  New code
+ * that passes a destination structure should use pibp_frame_info_v2 and
+ * pibp_get_frame_info_ex() so future fields and older layouts are handled
+ * safely.  pibp_add_frame() still accepts this legacy input structure.
  */
 typedef struct pibp_frame_info {
     uint32_t width;
@@ -207,11 +311,57 @@ typedef struct pibp_frame_info {
 } pibp_frame_info;
 
 /*
+ * Versioned, size-aware APNG frame metadata.  Supported structure version:
+ * PIBP_FRAME_INFO_VERSION (currently 1).  Before calling
+ * pibp_get_frame_info_ex(), the caller must initialize:
+ *   frame->struct_size = frame_size (the number of writable bytes supplied)
+ *   frame->version     = PIBP_FRAME_INFO_VERSION
+ * All other fields are outputs populated by the library.  Fields are an
+ * ordered prefix-stable layout: a caller with an older layout may pass its
+ * smaller structure size and only fields that fit within frame_size are
+ * written.  Bytes after frame_size are never touched.  A structure version
+ * newer than this library supports returns PIBP_UNSUPPORTED_FEATURE; invalid
+ * size/version combinations return PIBP_INVALID_ARGUMENT.
+ */
+#define PIBP_FRAME_INFO_VERSION 1u
+#define PIBP_FRAME_INFO_VERSION_CURRENT PIBP_FRAME_INFO_VERSION
+
+typedef struct pibp_frame_info_v2 {
+    size_t struct_size;
+    uint32_t version;
+    uint32_t width;
+    uint32_t height;
+    uint32_t x_offset;
+    uint32_t y_offset;
+    uint16_t delay_num;
+    uint16_t delay_den;
+    uint8_t dispose_op;
+    uint8_t blend_op;
+    uint8_t is_default_image;
+    uint8_t reserved0;
+    size_t row_bytes;
+} pibp_frame_info_v2;
+
+/*
  * Create a read or write context.  Returns NULL if memory cannot be
  * allocated.  Free the context with the matching destroy function.
  */
 PIBP_API pibp_structp pibp_create_read_struct(void);
 PIBP_API pibp_structp pibp_create_write_struct(void);
+
+/*
+ * Install (or, with allocator == NULL, reset to the default) a per-context
+ * custom allocator.  Must be called after creating the context and before
+ * any allocation associated with it begins.  The callbacks and user_data are
+ * copied; the allocator structure is not retained.  Returns PIBP_OK on
+ * success and clears the context error.  Invalid/null context or callback
+ * arguments, version 0 or an undersized structure, or calling after context
+ * allocation has begun returns PIBP_INVALID_ARGUMENT and leaves the previous
+ * configuration unchanged.  A future allocator version returns
+ * PIBP_UNSUPPORTED_FEATURE.
+ */
+PIBP_API pibp_error pibp_set_allocator(pibp_structp pibp,
+                                       const pibp_allocator *allocator);
 
 /*
  * Free a context and every info structure still attached to it, then store
@@ -271,12 +421,24 @@ PIBP_API pibp_error pibp_get_error(pibp_structp pibp);
 PIBP_API const char *pibp_get_error_message(pibp_structp pibp);
 
 /*
- * Return the library version as a static string, for example "0.8.0".
+ * Return the library version as a static string, for example "0.8.1".
  * Compile-time version/API macros are available from pibp_version.h included
  * by this header: PIBP_VERSION_MAJOR, PIBP_VERSION_MINOR,
  * PIBP_VERSION_PATCH, PIBP_VERSION_STRING, and PIBP_API_VERSION.
  */
 PIBP_API const char *pibp_get_version_string(void);
+
+/*
+ * Return the public C API contract version supported by the loaded library
+ * at runtime.  This is independent of the product/release version string
+ * returned by pibp_get_version_string().  The value uses the
+ * PIBP_API_VERSION_ENCODE(major, minor, patch) encoding from pibp_version.h;
+ * PIBP_API_VERSION_MAJOR(value), PIBP_API_VERSION_MINOR(value), and
+ * PIBP_API_VERSION_PATCH(value) extract the components.  Applications can
+ * detect a header/library mismatch by comparing pibp_get_api_version() with
+ * the compile-time PIBP_API_VERSION macro from the header they used.
+ */
+PIBP_API uint32_t pibp_get_api_version(void);
 
 /*
  * Set the worker thread count for this context.  Applies to both read and
@@ -381,13 +543,17 @@ PIBP_API pibp_error pibp_set_chunk_list(pibp_structp pibp,
  * Select custom callback I/O for a read or write context.  io_ptr is stored
  * in the context and returned by pibp_get_io_ptr(); it is borrowed user data
  * and is not interpreted or freed by the library.  Callbacks are synchronous
- * and are not incremental streaming APIs: a read callback's complete input
- * is buffered before decoding, and a write callback receives the encoded
- * output only after the complete output has been assembled.  The read
- * callback returns 0 for EOF; a return greater than length is an I/O error.
- * The write callback returning 0 or greater than length is an I/O error.
- * Passing NULL for the callback is invalid.  Old and _ex callback variants
- * are mutually exclusive per direction: configuring one clears the other.
+ * and execute on the calling thread.  Legacy and _ex callbacks are buffered:
+ * a legacy/_ex read callback's complete input is buffered before decoding, and
+ * a legacy/_ex write callback receives the encoded output after it has been
+ * assembled.  Genuine incremental I/O is provided by the _stream callbacks
+ * registered with pibp_set_read_callback_stream() and
+ * pibp_set_write_callback_stream().  The legacy read callback returns 0 for
+ * EOF; a return greater than length is an I/O error.  The legacy write
+ * callback returning 0 or greater than length is an I/O error.  Passing NULL
+ * for the callback is invalid.  The legacy, _ex, and _stream callback
+ * variants are mutually exclusive per direction: configuring one clears the
+ * other variants for that direction.
  */
 PIBP_API pibp_error pibp_init_io(pibp_structp pibp, const char *filename);
 
@@ -402,12 +568,12 @@ PIBP_API pibp_error pibp_set_write_callback(pibp_structp pibp,
  * Error-aware callback registration.  These behave like
  * pibp_set_read_callback()/pibp_set_write_callback() and use the same
  * borrowed io_ptr returned by pibp_get_io_ptr(), but register the *_ex
- * callback typedefs above.  Registering an old callback clears the
- * corresponding _ex callback; registering an _ex callback clears the
- * corresponding old callback.  Read and write callback configuration are
- * independent.  Callbacks execute synchronously on the calling thread in
- * the existing whole-image model; the library does not invoke callbacks
- * concurrently for one context.
+ * callback typedefs above.  Registering any callback family (legacy, _ex, or
+ * _stream) clears the other families for that direction.  Read and write
+ * callback configuration are independent.  These callbacks execute
+ * synchronously on the calling thread in the whole-image buffered model; the
+ * library does not invoke callbacks concurrently for one context.  Use the
+ * _stream setters for genuine incremental I/O.
  */
 PIBP_API pibp_error pibp_set_read_callback_ex(pibp_structp pibp,
                                       pibp_read_fn_ex read_fn,
@@ -415,6 +581,31 @@ PIBP_API pibp_error pibp_set_read_callback_ex(pibp_structp pibp,
 PIBP_API pibp_error pibp_set_write_callback_ex(pibp_structp pibp,
                                        pibp_write_fn_ex write_fn,
                                        void *io_ptr);
+
+/*
+ * Register genuine incremental streaming callbacks.  Registration behaves
+ * like the other callback setters and is mutually exclusive per direction:
+ * selecting a legacy, _ex, or streaming callback clears the other callback
+ * variants for that direction.  The streaming read callback pulls input only
+ * as PNG parsing/decoding needs it (it does not first buffer the complete
+ * file).  The streaming write callback receives signature, chunks, and
+ * compressed data incrementally as it is produced: multi-group IDAT data is
+ * written as each group completes, while a single-group/interlaced stream and
+ * each APNG frame's compressed stream are written when that stream completes;
+ * the complete encoded PNG is never assembled in memory first.  Partial
+ * reads/writes follow the contracts documented with the callback typedefs.
+ * On failure, callback diagnostics/errors propagate, decoded state or write
+ * image state is invalidated per the read/write workflow, and a failed
+ * streaming write may already have delivered partial output to the callback.
+ */
+PIBP_API pibp_error pibp_set_read_callback_stream(
+    pibp_structp pibp,
+    pibp_stream_read_fn read_fn,
+    void *io_ptr);
+PIBP_API pibp_error pibp_set_write_callback_stream(
+    pibp_structp pibp,
+    pibp_stream_write_fn write_fn,
+    void *io_ptr);
 PIBP_API void *pibp_get_io_ptr(pibp_structp pibp);
 
 /*
@@ -545,7 +736,8 @@ PIBP_API pibp_error pibp_transfer_image(pibp_structp destination_pibp,
  * clears exposed output buffers/statistics, so the caller can recover by
  * configuring a new image with pibp_set_ihdr() or pibp_transfer_image().
  * File output is written atomically via a temporary file and rename on
- * success.
+ * success.  Streaming callback output is delivered incrementally, so a failed
+ * callback may have already received a prefix of the output.
  */
 PIBP_API pibp_error pibp_write_info(pibp_structp pibp, pibp_infop info);
 PIBP_API pibp_error pibp_write_image(pibp_structp pibp, pibp_infop info);
@@ -670,6 +862,22 @@ PIBP_API const uint8_t *pibp_get_image_data(pibp_infop info, size_t *size);
 PIBP_API pibp_error pibp_get_frame_info(pibp_infop info,
                                size_t index,
                                pibp_frame_info *frame);
+/*
+ * Size/version-aware frame-info getter.  The caller sets frame->struct_size
+ * and frame->version as documented at pibp_frame_info_v2; frame_size is the
+ * writable size of *frame (and must equal frame->struct_size).  Only fields
+ * that fit within frame_size are written, never beyond frame_size.  Returns
+ * PIBP_OK on success, PIBP_INVALID_ARGUMENT for null/stale/invalid handle,
+ * index, or size/version combination, and PIBP_UNSUPPORTED_FEATURE for a
+ * newer unsupported structure version.  Null pointers, invalid size/version
+ * combinations, stale/unpopulated handles, and invalid frame indices return
+ * PIBP_INVALID_ARGUMENT; the destination is not written on validation
+ * failure.
+ */
+PIBP_API pibp_error pibp_get_frame_info_ex(pibp_infop info,
+                                           size_t index,
+                                           pibp_frame_info_v2 *frame,
+                                           size_t frame_size);
 PIBP_API const uint8_t *pibp_get_frame_data(pibp_infop info,
                                    size_t index,
                                    size_t *size);

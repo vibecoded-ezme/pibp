@@ -76,10 +76,17 @@ size_t read_ex(pibp_structp pibp, void *buffer, size_t length,
 int
 main()
 {
+    if (pibp_get_api_version() != PIBP_API_VERSION) {
+        return 1;
+    }
     std::vector<unsigned char> png;
     {
         pibp_structp write = pibp_create_write_struct();
         if (write == nullptr) {
+            return 1;
+        }
+        if (pibp_set_allocator(write, nullptr) != PIBP_OK) {
+            pibp_destroy_write_struct(&write);
             return 1;
         }
         pibp_infop info = pibp_create_info_struct(write);
@@ -90,11 +97,16 @@ main()
         bool failed = false;
         Sink sink;
         failed |= pibp_set_filter(write, PIBP_FILTER_NONE) != PIBP_OK;
-        failed |= pibp_set_write_callback_ex(write, write_ex, &sink)
+        failed |= pibp_set_write_callback_stream(write, write_ex, &sink)
             != PIBP_OK;
         failed |= pibp_set_pibp_output(write, 0) != PIBP_OK;
         failed |= pibp_get_error(write) != PIBP_OK;
         failed |= pibp_set_ihdr(info, 2, 2, 8, 2, 0, 0, 0) != PIBP_OK;
+        pibp_frame_info_v2 frame{};
+        frame.struct_size = sizeof(frame);
+        frame.version = PIBP_FRAME_INFO_VERSION;
+        failed |= pibp_get_frame_info_ex(info, 0, &frame, sizeof(frame))
+            != PIBP_INVALID_ARGUMENT;
         failed |= pibp_set_image_data(info, kPixels, sizeof(kPixels))
             != PIBP_OK;
         failed |= pibp_write_info(write, info) != PIBP_OK;
@@ -121,7 +133,7 @@ main()
         Source source;
         source.data = png.data();
         source.size = png.size();
-        failed |= pibp_set_read_callback_ex(read, read_ex, &source)
+        failed |= pibp_set_read_callback_stream(read, read_ex, &source)
             != PIBP_OK;
         failed |= pibp_read_info(read, info) != PIBP_OK;
         failed |= pibp_read_image(read, info) != PIBP_OK;
@@ -138,7 +150,8 @@ main()
         pibp_destroy_read_struct(&read);
     }
     if (std::strcmp(PIBP_VERSION_STRING, pibp_get_version_string()) != 0
-        || PIBP_API_VERSION != 1) {
+        || PIBP_API_VERSION != 1
+        || pibp_get_api_version() != PIBP_API_VERSION) {
         return 1;
     }
     std::puts("C++ consumer passed");

@@ -11,6 +11,7 @@
 #include <isa-l/crc.h>
 #include <isa-l/igzip_lib.h>
 
+#include "allocator.hpp"
 namespace pibp::deflate::providers
 {
 namespace
@@ -69,7 +70,7 @@ isal_bound(size_t input_size, size_t* bound)
 struct IsalCompressState
 {
     isal_zstream stream{};
-    std::unique_ptr<uint8_t[]> level_buf;
+    pibp::UniqueArray<uint8_t> level_buf;
     size_t level_buf_size{ 0 };
     int level{ 0 };
     flush_mode pending_flush{ flush_mode::none };
@@ -98,17 +99,22 @@ isal_compress_create(void** state, int level)
     if (level < 0 || level > 9) {
         return result::unsupported;
     }
-    auto* value = new (std::nothrow) IsalCompressState();
+    auto* value = allocate_object_nothrow<IsalCompressState>();
     if (value == nullptr) {
         return result::out_of_memory;
     }
     value->level = map_level(level);
     value->level_buf_size = level_buffer_size(value->level);
     if (value->level_buf_size != 0) {
-        value->level_buf.reset(
-            new (std::nothrow) uint8_t[value->level_buf_size]);
+        try {
+            value->level_buf =
+                pibp::make_array_unique<uint8_t>(value->level_buf_size);
+        } catch (const std::bad_alloc&) {
+            destroy_object(value);
+            return result::out_of_memory;
+        }
         if (value->level_buf == nullptr) {
-            delete value;
+            destroy_object(value);
             return result::out_of_memory;
         }
     }
@@ -126,7 +132,7 @@ isal_compress_create(void** state, int level)
 void
 isal_compress_destroy(void* state)
 {
-    delete static_cast<IsalCompressState*>(state);
+    destroy_object(static_cast<IsalCompressState*>(state));
 }
 
 void
@@ -213,7 +219,7 @@ isal_compress_oneshot(void* state,
         return result::unsupported;
     }
     size_t bound = 0;
-    if (!isal_bound(input_size, &bound)) {
+    if (!isal_bound(input_size, &bound) || bound > kMaxIsalChunk) {
         return result::unsupported;
     }
     if (required != nullptr) {
@@ -407,7 +413,7 @@ isal_decompress_create(void** state, format stream_format)
     if (stream_format != format::raw && stream_format != format::zlib) {
         return result::unsupported;
     }
-    auto* value = new (std::nothrow) IsalDecompressState();
+    auto* value = allocate_object_nothrow<IsalDecompressState>();
     if (value == nullptr) {
         return result::out_of_memory;
     }
@@ -423,7 +429,7 @@ isal_decompress_create(void** state, format stream_format)
 void
 isal_decompress_destroy(void* state)
 {
-    delete static_cast<IsalDecompressState*>(state);
+    destroy_object(static_cast<IsalDecompressState*>(state));
 }
 
 result
@@ -582,7 +588,8 @@ isal_decompress_stream(void* state,
         value->stream.avail_out = static_cast<uint32_t>(output_chunk);
 
         const int rc = isal_inflate(&value->stream);
-        if (rc < 0) {
+        if (rc < 0 || (rc != ISAL_DECOMP_OK && rc != ISAL_END_INPUT
+                       && rc != ISAL_OUT_OVERFLOW)) {
             value->poisoned = true;
             return map_decompress_error(rc);
         }

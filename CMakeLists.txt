@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.17)
-project(pibp VERSION 0.8.0 LANGUAGES C CXX)
+project(pibp VERSION 0.8.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -36,19 +36,38 @@ endif()
 if(PIBP_MIMALLOC AND PIBP_SANITIZE)
   message(FATAL_ERROR "pibp: PIBP_MIMALLOC cannot be combined with sanitizers")
 endif()
+if(PIBP_STATIC AND PIBP_SANITIZE)
+  message(FATAL_ERROR "pibp: PIBP_STATIC cannot be combined with sanitizers")
+endif()
 
 find_package(Threads REQUIRED)
+
+function(pibp_apply_sanitizers target)
+  if(PIBP_SANITIZE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(${target} PRIVATE
+      -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(${target} PRIVATE -fsanitize=address,undefined)
+  endif()
+endfunction()
 
 if(PIBP_NATIVE)
   include(CheckCCompilerFlag)
   include(CheckCXXCompilerFlag)
   check_c_compiler_flag("-march=native" PIBP_HAS_MARCH_C)
   check_cxx_compiler_flag("-march=native" PIBP_HAS_MARCH_CXX)
+  check_c_compiler_flag("-mtune=native" PIBP_HAS_MTUNE_C)
+  check_cxx_compiler_flag("-mtune=native" PIBP_HAS_MTUNE_CXX)
   if(PIBP_HAS_MARCH_C)
-    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -march=native -mtune=native")
+    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -march=native")
+  endif()
+  if(PIBP_HAS_MTUNE_C)
+    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -mtune=native")
   endif()
   if(PIBP_HAS_MARCH_CXX)
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -march=native -mtune=native")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -march=native")
+  endif()
+  if(PIBP_HAS_MTUNE_CXX)
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -mtune=native")
   endif()
 endif()
 
@@ -56,6 +75,48 @@ if(POLICY CMP0169)
   cmake_policy(SET CMP0169 OLD)
 endif()
 include(FetchContent)
+
+# Dependency options are forced into the cache only while configuring each
+# fetched dependency, then restored so add_subdirectory(pibp) consumers do not
+# have their BUILD_SHARED_LIBS/BUILD_TESTING or dependency settings mutated.
+function(pibp_cache_save_list)
+  foreach(variable IN LISTS ARGN)
+    if(DEFINED CACHE{${variable}})
+      get_property(_pibp_type CACHE ${variable} PROPERTY TYPE)
+      get_property(_pibp_value CACHE ${variable} PROPERTY VALUE)
+      set(PIBP_CACHE_SAVED_${variable}_SET TRUE PARENT_SCOPE)
+      set(PIBP_CACHE_SAVED_${variable}_TYPE "${_pibp_type}" PARENT_SCOPE)
+      set(PIBP_CACHE_SAVED_${variable}_VALUE "${_pibp_value}" PARENT_SCOPE)
+    else()
+      set(PIBP_CACHE_SAVED_${variable}_SET FALSE PARENT_SCOPE)
+    endif()
+  endforeach()
+endfunction()
+
+function(pibp_cache_restore_list)
+  foreach(variable IN LISTS ARGN)
+    if(PIBP_CACHE_SAVED_${variable}_SET)
+      set(${variable} "${PIBP_CACHE_SAVED_${variable}_VALUE}"
+        CACHE ${PIBP_CACHE_SAVED_${variable}_TYPE} "" FORCE)
+    else()
+      unset(${variable} CACHE)
+    endif()
+  endforeach()
+endfunction()
+
+function(pibp_fetch_isal)
+  # ISA-L has unconditional install() rules with no option to disable them.
+  # Setting this in the function scope suppresses only ISA-L's install rules
+  # (the child directory inherits the setting).
+  set(CMAKE_SKIP_INSTALL_RULES TRUE)
+  FetchContent_MakeAvailable(isal)
+  # Keep the parent install script's include target valid while leaving no
+  # ISA-L install rules (also replaces a stale script from older builds).
+  if(DEFINED isal_BINARY_DIR)
+    file(WRITE "${isal_BINARY_DIR}/cmake_install.cmake"
+      "# ISA-L install rules are disabled by pibp.\n")
+  endif()
+endfunction()
 
 if(NOT PIBP_DEFLATE_ZLIB AND NOT PIBP_DEFLATE_LIBDEFLATE
    AND NOT PIBP_DEFLATE_ISAL)
@@ -88,6 +149,10 @@ if(PIBP_DEFLATE_ZLIB)
   if(PIBP_ZLIB_PROVIDER STREQUAL "ZLIB_NG")
     # zlib-ng with the zlib-compatible API.  The exact revision matches pibp
     # so both projects exercise the same compressor.
+    pibp_cache_save_list(
+      ZLIB_COMPAT BUILD_SHARED_LIBS BUILD_TESTING WITH_GTEST
+      WITH_BENCHMARKS ZLIB_ENABLE_TESTS ZLIBNG_ENABLE_TESTS SKIP_INSTALL_ALL
+      WITH_CRC32_CHORBA WITH_NATIVE_INSTRUCTIONS)
     set(ZLIB_COMPAT ON CACHE BOOL "" FORCE)
     set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
     set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
@@ -107,6 +172,10 @@ if(PIBP_DEFLATE_ZLIB)
       GIT_REPOSITORY https://github.com/zlib-ng/zlib-ng.git
       GIT_TAG 12731092979c6d07f42da27da673a9f6c7b13586)
     FetchContent_MakeAvailable(zlibng)
+    pibp_cache_restore_list(
+      ZLIB_COMPAT BUILD_SHARED_LIBS BUILD_TESTING WITH_GTEST
+      WITH_BENCHMARKS ZLIB_ENABLE_TESTS ZLIBNG_ENABLE_TESTS SKIP_INSTALL_ALL
+      WITH_CRC32_CHORBA WITH_NATIVE_INSTRUCTIONS)
     # zlib-ng creates zlibstatic as an alias in single-config static builds;
     # refer to the real zlib-ng target so properties can be set on it.
     set(PIBP_SELECTED_ZLIB_TARGET zlib-ng)
@@ -119,6 +188,9 @@ if(PIBP_DEFLATE_ZLIB)
       "${zlibng_SOURCE_DIR}")
   elseif(PIBP_ZLIB_PROVIDER STREQUAL "ZLIB")
     # Upstream zlib via FetchContent (pinned to release 1.4).
+    pibp_cache_save_list(
+      BUILD_SHARED_LIBS BUILD_TESTING ZLIB_BUILD_TESTING ZLIB_BUILD_SHARED
+      ZLIB_BUILD_STATIC ZLIB_BUILD_EXAMPLES ZLIB_BUILD_MINIZIP ZLIB_INSTALL)
     set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
     set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
     set(ZLIB_BUILD_TESTING OFF CACHE BOOL "" FORCE)
@@ -126,10 +198,14 @@ if(PIBP_DEFLATE_ZLIB)
     set(ZLIB_BUILD_STATIC ON CACHE BOOL "" FORCE)
     set(ZLIB_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
     set(ZLIB_BUILD_MINIZIP OFF CACHE BOOL "" FORCE)
+    set(ZLIB_INSTALL OFF CACHE BOOL "" FORCE)
     FetchContent_Declare(zlib
       GIT_REPOSITORY https://github.com/madler/zlib.git
       GIT_TAG 99623ef7097352da7993ba614161fd6a311e046e6)
     FetchContent_MakeAvailable(zlib)
+    pibp_cache_restore_list(
+      BUILD_SHARED_LIBS BUILD_TESTING ZLIB_BUILD_TESTING ZLIB_BUILD_SHARED
+      ZLIB_BUILD_STATIC ZLIB_BUILD_EXAMPLES ZLIB_BUILD_MINIZIP ZLIB_INSTALL)
     if(TARGET zlibstatic)
       set(PIBP_SELECTED_ZLIB_TARGET zlibstatic)
     elseif(TARGET zlib)
@@ -164,6 +240,9 @@ endif()
 if(PIBP_DEFLATE_LIBDEFLATE)
   # libdeflate handles complete raw DEFLATE streams and checksums.  It cannot
   # produce the sync-flushed fragments used by the independent-chunk encoder.
+  pibp_cache_save_list(
+    LIBDEFLATE_BUILD_STATIC_LIB LIBDEFLATE_BUILD_SHARED_LIB
+    LIBDEFLATE_BUILD_GZIP LIBDEFLATE_BUILD_TESTS LIBDEFLATE_INSTALL)
   set(LIBDEFLATE_BUILD_STATIC_LIB ON CACHE BOOL "" FORCE)
   set(LIBDEFLATE_BUILD_SHARED_LIB OFF CACHE BOOL "" FORCE)
   set(LIBDEFLATE_BUILD_GZIP OFF CACHE BOOL "" FORCE)
@@ -173,6 +252,9 @@ if(PIBP_DEFLATE_LIBDEFLATE)
     GIT_REPOSITORY https://github.com/ebiggers/libdeflate.git
     GIT_TAG 92e6a0db9fa848d742f9eb286c92afc60f2c3dda)
   FetchContent_MakeAvailable(libdeflate)
+  pibp_cache_restore_list(
+    LIBDEFLATE_BUILD_STATIC_LIB LIBDEFLATE_BUILD_SHARED_LIB
+    LIBDEFLATE_BUILD_GZIP LIBDEFLATE_BUILD_TESTS LIBDEFLATE_INSTALL)
   set_target_properties(libdeflate_static PROPERTIES
     POSITION_INDEPENDENT_CODE ON)
 endif()
@@ -190,6 +272,10 @@ if(PIBP_DEFLATE_ISAL)
         "pibp: NASM is required for the ISA-L provider on x86-64")
     endif()
   endif()
+  pibp_cache_save_list(
+    ISAL_BUILD_TESTS ISAL_BUILD_PERF_TESTS ISAL_BUILD_FUZZ_TESTS
+    ISAL_BUILD_ISAL_SHIM ISAL_BUILD_IGZIP_CLI ISAL_BUILD_SHARED_LIBS
+    BUILD_SHARED_LIBS)
   set(ISAL_BUILD_TESTS OFF CACHE BOOL "" FORCE)
   set(ISAL_BUILD_PERF_TESTS OFF CACHE BOOL "" FORCE)
   set(ISAL_BUILD_FUZZ_TESTS OFF CACHE BOOL "" FORCE)
@@ -200,11 +286,25 @@ if(PIBP_DEFLATE_ISAL)
   FetchContent_Declare(isal
     GIT_REPOSITORY https://github.com/intel/isa-l.git
     GIT_TAG 7c3479e0a9dac17f448603ec1ad64c7c625f530c)
-  FetchContent_MakeAvailable(isal)
+  pibp_fetch_isal()
+  pibp_cache_restore_list(
+    ISAL_BUILD_TESTS ISAL_BUILD_PERF_TESTS ISAL_BUILD_FUZZ_TESTS
+    ISAL_BUILD_ISAL_SHIM ISAL_BUILD_IGZIP_CLI ISAL_BUILD_SHARED_LIBS
+    BUILD_SHARED_LIBS)
   set_target_properties(isal PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  # ISA-L's public headers contain anonymous structs that trip -Wpedantic;
+  # treat the dependency include directory as a system include.
+  get_target_property(PIBP_ISAL_INCLUDE_DIRS isal INTERFACE_INCLUDE_DIRECTORIES)
+  if(PIBP_ISAL_INCLUDE_DIRS)
+    set_target_properties(isal PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "")
+    target_include_directories(isal SYSTEM INTERFACE ${PIBP_ISAL_INCLUDE_DIRS})
+  endif()
 endif()
 
 if(PIBP_MIMALLOC AND NOT PIBP_BACKEND_ONLY)
+  pibp_cache_save_list(
+    MI_BUILD_SHARED MI_BUILD_STATIC MI_BUILD_OBJECT MI_BUILD_TESTS
+    MI_BUILD_TOOLS MI_OVERRIDE MI_OVERRIDE_CXX MI_OPT_ARCH)
   set(MI_BUILD_SHARED OFF CACHE BOOL "" FORCE)
   set(MI_BUILD_STATIC ON CACHE BOOL "" FORCE)
   set(MI_BUILD_OBJECT OFF CACHE BOOL "" FORCE)
@@ -219,6 +319,9 @@ if(PIBP_MIMALLOC AND NOT PIBP_BACKEND_ONLY)
     GIT_REPOSITORY https://github.com/microsoft/mimalloc.git
     GIT_TAG a959ed113802407dfc01bc6a53a5a60fc6ec6f54)
   FetchContent_MakeAvailable(mimalloc)
+  pibp_cache_restore_list(
+    MI_BUILD_SHARED MI_BUILD_STATIC MI_BUILD_OBJECT MI_BUILD_TESTS
+    MI_BUILD_TOOLS MI_OVERRIDE MI_OVERRIDE_CXX MI_OPT_ARCH)
   if(TARGET mimalloc-static)
     set_target_properties(mimalloc-static PROPERTIES
       POSITION_INDEPENDENT_CODE ON)
@@ -243,6 +346,7 @@ configure_file(config/pibp_version.h.in
 set(PIBP_DEFLATE_PROVIDER_DECLARATIONS "")
 set(PIBP_DEFLATE_PROVIDER_REGISTRATIONS "")
 set(PIBP_DEFLATE_BACKEND_SOURCES
+  src/allocator.cpp
   src/deflate_backend.cpp
   src/deflate_checksum.cpp
   src/deflate_ops.cpp)
@@ -278,45 +382,58 @@ configure_file(config/pibp_deflate_registration.cpp.in
                "${PIBP_DEFLATE_REGISTRATION_SOURCE}" @ONLY)
 list(APPEND PIBP_DEFLATE_BACKEND_SOURCES "${PIBP_DEFLATE_REGISTRATION_SOURCE}")
 
-add_library(pibp_deflate_backend STATIC ${PIBP_DEFLATE_BACKEND_SOURCES})
-set_target_properties(pibp_deflate_backend PROPERTIES
-  OUTPUT_NAME pibp_deflate_backend
-  C_STANDARD 99
-  C_STANDARD_REQUIRED ON
-  C_EXTENSIONS OFF)
-target_compile_definitions(pibp_deflate_backend PRIVATE
-  PIBP_DEFLATE_TEST_HOOKS=1)
-target_include_directories(pibp_deflate_backend PUBLIC
-  "${CMAKE_CURRENT_SOURCE_DIR}/src"
-  "${CMAKE_CURRENT_SOURCE_DIR}/include"
-  "${CMAKE_CURRENT_BINARY_DIR}/include")
-if(PIBP_DEFLATE_ZLIB)
-  target_link_libraries(pibp_deflate_backend PRIVATE pibp_zlib_dependency)
-endif()
-if(PIBP_DEFLATE_LIBDEFLATE)
-  target_link_libraries(pibp_deflate_backend PRIVATE libdeflate_static)
-endif()
-if(PIBP_DEFLATE_ISAL)
-  target_link_libraries(pibp_deflate_backend PRIVATE isal)
-endif()
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_compile_options(pibp_deflate_backend PRIVATE
-    -Wall -Wextra -Wpedantic -fstack-protector-strong
-    -Wformat -Wformat-security)
-  target_compile_definitions(pibp_deflate_backend PRIVATE
-    _GLIBCXX_ASSERTIONS)
-endif()
+function(pibp_configure_deflate_backend target output_name)
+  set_target_properties(${target} PROPERTIES
+    OUTPUT_NAME ${output_name}
+    C_STANDARD 99
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF)
+  target_include_directories(${target} PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_BINARY_DIR}/include")
+  if(PIBP_DEFLATE_ZLIB)
+    target_link_libraries(${target} PRIVATE pibp_zlib_dependency)
+  endif()
+  if(PIBP_DEFLATE_LIBDEFLATE)
+    target_link_libraries(${target} PRIVATE libdeflate_static)
+  endif()
+  if(PIBP_DEFLATE_ISAL)
+    target_link_libraries(${target} PRIVATE isal)
+  endif()
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(${target} PRIVATE
+      -Wall -Wextra -Wpedantic -fstack-protector-strong
+      -Wformat -Wformat-security)
+    target_compile_definitions(${target} PRIVATE
+      _GLIBCXX_ASSERTIONS)
+  endif()
+  pibp_apply_sanitizers(${target})
+endfunction()
 
-add_executable(pibp_deflate_backend_test
+# Production backend library: no test-only registry reset hook.
+add_library(pibp_deflate_backend STATIC ${PIBP_DEFLATE_BACKEND_SOURCES})
+pibp_configure_deflate_backend(pibp_deflate_backend pibp_deflate_backend)
+
+# Test-only copy of the backend with the private registry reset hook enabled.
+add_library(pibp_deflate_backend_testlib STATIC EXCLUDE_FROM_ALL
+  ${PIBP_DEFLATE_BACKEND_SOURCES})
+pibp_configure_deflate_backend(
+  pibp_deflate_backend_testlib pibp_deflate_backend_testlib)
+target_compile_definitions(pibp_deflate_backend_testlib PRIVATE
+  PIBP_DEFLATE_TEST_HOOKS=1)
+
+add_executable(pibp_deflate_backend_test EXCLUDE_FROM_ALL
   tests/deflate_backend_test.cpp)
 target_compile_definitions(pibp_deflate_backend_test PRIVATE
   PIBP_DEFLATE_TEST_HOOKS=1)
 target_link_libraries(pibp_deflate_backend_test PRIVATE
-  pibp_deflate_backend Threads::Threads)
+  pibp_deflate_backend_testlib Threads::Threads)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(pibp_deflate_backend_test PRIVATE
     -Wall -Wextra -Wpedantic -Wformat -Wformat-security)
 endif()
+pibp_apply_sanitizers(pibp_deflate_backend_test)
 
 if(PIBP_BACKEND_ONLY)
   return()
@@ -483,6 +600,11 @@ if(PIBP_TEST_HOOKS)
     PIBP_TEST_HOOKS=1)
   target_link_libraries(pibp_worker_failure_test PRIVATE
     pibp_static Threads::Threads)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(pibp_worker_failure_test PRIVATE
+      -UNDEBUG -Wall -Wextra -Wpedantic -Wformat -Wformat-security)
+  endif()
+  pibp_apply_sanitizers(pibp_worker_failure_test)
 endif()
 
 # Public-API tests are built on demand by `make test-api` rather than as part
@@ -520,6 +642,7 @@ function(pibp_add_api_test target source)
     target_compile_options(${target} PRIVATE
       -UNDEBUG -Wall -Wextra -Wpedantic -Wformat -Wformat-security)
   endif()
+  pibp_apply_sanitizers(${target})
 endfunction()
 
 pibp_add_api_test(pibp_api_smoke tests/api_smoke.c)
@@ -531,6 +654,9 @@ pibp_add_api_test(pibp_api_correctness tests/api_correctness.c)
 pibp_add_api_test(pibp_api_callback_ex tests/api_callback_ex.c)
 pibp_add_api_test(pibp_api_pibp_output tests/api_pibp_output.c)
 pibp_add_api_test(pibp_api_version_cpp tests/api_version_cpp.cpp)
+pibp_add_api_test(pibp_api_versioned_info tests/api_versioned_info.c)
+pibp_add_api_test(pibp_api_allocator tests/api_allocator.c)
+pibp_add_api_test(pibp_api_stream tests/api_stream.c)
 
 set(PIBP_API_TEST_TARGETS
   pibp_api_smoke
@@ -541,7 +667,10 @@ set(PIBP_API_TEST_TARGETS
   pibp_api_correctness
   pibp_api_callback_ex
   pibp_api_pibp_output
-  pibp_api_version_cpp)
+  pibp_api_version_cpp
+  pibp_api_versioned_info
+  pibp_api_allocator
+  pibp_api_stream)
 set(PIBP_API_TEST_WORK_DIR "${CMAKE_CURRENT_BINARY_DIR}/api-tests")
 file(MAKE_DIRECTORY "${PIBP_API_TEST_WORK_DIR}")
 
@@ -567,6 +696,12 @@ add_custom_target(pibp_test_api
   COMMAND $<TARGET_FILE:pibp_api_pibp_output>
   COMMAND ${CMAKE_COMMAND} -E echo "  api_version_cpp"
   COMMAND $<TARGET_FILE:pibp_api_version_cpp>
+  COMMAND ${CMAKE_COMMAND} -E echo "  api_versioned_info"
+  COMMAND $<TARGET_FILE:pibp_api_versioned_info>
+  COMMAND ${CMAKE_COMMAND} -E echo "  api_allocator"
+  COMMAND $<TARGET_FILE:pibp_api_allocator>
+  COMMAND ${CMAKE_COMMAND} -E echo "  api_stream"
+  COMMAND $<TARGET_FILE:pibp_api_stream>
   DEPENDS ${PIBP_API_TEST_TARGETS}
   WORKING_DIRECTORY "${PIBP_API_TEST_WORK_DIR}"
   COMMENT "Running API tests"
@@ -579,6 +714,10 @@ target_include_directories(pibp PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
   "${CMAKE_CURRENT_BINARY_DIR}/include")
 target_link_libraries(pibp PRIVATE pibp_static Threads::Threads)
+if(WIN32 AND MINGW)
+  # MinGW needs the Unicode entry point for wmain().
+  target_link_options(pibp PRIVATE -municode)
+endif()
 if(PIBP_DEFLATE_ZLIB)
   target_link_libraries(pibp PRIVATE pibp_zlib_dependency)
 endif()
